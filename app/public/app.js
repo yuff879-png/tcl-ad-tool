@@ -564,12 +564,14 @@ function renderState(state) {
   $$('[data-token-symbol]').forEach(el => { el.textContent = token?.symbol || '代币'; });
   text('#wallet-token', token?.balance != null ? wholeToken(token.balance) : '—'); text('#token-label', token ? token.symbol + ' 余额（预检时）' : '广告代币余额');
   text('#wallet-tag', state.wallet ? '已读取资源' : '未预检'); $('#wallet-tag').className = 'badge ' + (state.wallet ? 'success' : 'neutral');
-  const energyLow = state.wallet && Number(state.wallet.energy) < c.minEnergy;
-  if (energyLow) { text('#wallet-tag', '能量不足'); $('#wallet-tag').className = 'badge warning'; }
+  const seamlessEnergy = c.assetType !== 'TRC10' && state.energyPlatform?.linked && state.energyPlatform.policy?.effective_mode === 'seamless';
+  const energyLow = !seamlessEnergy && state.wallet && Number(state.wallet.energy) < c.minEnergy;
+  if (seamlessEnergy) { text('#wallet-tag', '无感能量'); $('#wallet-tag').className = 'badge purple'; }
+  else if (energyLow) { text('#wallet-tag', '能量不足'); $('#wallet-tag').className = 'badge warning'; }
   // The display compares available energy with the configured minimum; it is not a guessed capacity.
   const energyRatio = state.wallet ? Math.min(100, Number(state.wallet.energy) / Math.max(c.minEnergy, 1) * 100) : 0;
   $('#energy-progress').style.width = energyRatio + '%'; $('#energy-progress').classList.toggle('low', Boolean(energyLow));
-  text('#energy-threshold', `最低要求 ${num(c.minEnergy)} 能量${state.wallet ? energyLow ? ' · 需补充资源' : ' · 已满足' : ' · 尚未预检'}`);
+  text('#energy-threshold', seamlessEnergy ? '已有能量优先使用，不足时由平台按需补能' : `最低要求 ${num(c.minEnergy)} 能量${state.wallet ? energyLow ? ' · 需补充资源' : ' · 已满足' : ' · 尚未预检'}`);
   text('#wallet-note', state.wallet ? `资源更新：${time(state.wallet.checkedAt)} · 可用带宽 ${num(state.wallet.bandwidth)}` : '点击「只读预检」读取余额、资源和代币精度');
   text('#rule-threshold', [c.watchTrx ? `TRX ≥ ${c.minTrx}` : '', c.watchUsdt ? `USDT ≥ ${c.minUsdt}` : ''].filter(Boolean).join(' / '));
   text('#rule-amount', `${c.assetType === 'TRC10' ? c.trc10SendAmount : c.sendAmount} ${token?.symbol || '代币'}`); text('#rule-addresses', `${c.watchedAddresses.length} / ${c.blacklist.length} 个地址`); text('#rule-limit', limitText(c.maxPerRun));
