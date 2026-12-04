@@ -22,7 +22,7 @@ function command(report, extra = {}) {
 }
 function fixture(t, extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcl-runtime-')), store = new Store(dir), c = linked(extra);
-  const calls = { reports: [], claims: [], results: [], starts: 0 }, state = { command: null, clock: 0 };
+  const calls = { reports: [], claims: [], results: [], starts: 0, pauses: 0 }, state = { command: null, clock: 0 };
   const engine = { state: 'stopped', mode: null, running: false, busy: false, headHeight: null, lastError: '',
     energyPolicy: { value: { revision: 7 }, requireMode: () => 'local' }, scanProgress: () => null, log: () => {} };
   const client = {
@@ -31,7 +31,8 @@ function fixture(t, extra = {}) {
     commandResult: async (id, input) => { calls.results.push({ id, ...input }); return { id, ...input }; },
   };
   const control = new RuntimeControl(store, () => c, engine, { factory: () => client, monotonic: () => state.clock,
-    startLive: async guard => { calls.starts++; guard(); engine.state = 'running'; engine.mode = 'live'; engine.running = true; } });
+    startLive: async guard => { calls.starts++; guard(); engine.state = 'running'; engine.mode = 'live'; engine.running = true; },
+    pause: async guard => { guard(); calls.pauses++; engine.state = 'stopped'; engine.running = false; engine.busy = false; engine.energyRecovery = null; } });
   const offer = (extra = {}) => { state.command = command({ instance_id: control.instanceId, config_fingerprint: control.configFingerprint() }, extra); return state.command; };
   const tick = async () => { await control.sync(); await control.execution; };
   t.after(async () => { await control.close(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -39,9 +40,11 @@ function fixture(t, extra = {}) {
 }
 
 test('runtime reports current version and explicit state without exposing secrets or inventing a scan', async t => {
-  const f = fixture(t); await f.tick();
+  const f = fixture(t); await f.tick(); await f.tick();
   const report = f.calls.reports[0];
   assert.equal(report.client_version, require('../package.json').version); assert.equal(report.sequence, 1);
+  assert.equal(report.protocol_version, 1); assert.equal(report.supported_actions, undefined);
+  assert.deepEqual(f.calls.reports[1].supported_actions, ['start_live', 'pause']);
   assert.equal(report.state, 'stopped'); assert.equal(report.last_scan_at, null); assert.equal(report.scan_height, null);
   assert.equal(report.start_block_reason, ''); assert.equal(report.start_config.token, f.c.tokenContract);
   assert.equal(report.start_config.amount, f.c.sendAmount);
@@ -173,11 +176,14 @@ async function appFixture(t) {
   await app.energyPolicy.sync();
   // Exercise actual startup/preflight and its guards, with the scan/send loop
   // replaced so even the synthetic chain cannot send a test transfer.
-  app.engine.loop = async () => {};
+  app.engine.loop = async () => {
+    while (app.engine.running) await app.engine.wait(60000);
+    app.engine.state = app.engine.failure ? 'fault' : 'stopped';
+  };
   const origin = `http://127.0.0.1:${app.port}`;
   const request = (route, body) => fetch(origin + route, { method: 'POST', headers: { Cookie: 'tcl_session=' + app.token,
     Origin: origin, 'X-TCL-Request': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  const offer = async () => { await app.runtimeControl.sync(); pending = command(requests.at(-1)); await app.runtimeControl.sync(); };
+  const offer = async (extra = {}) => { pending = null; await app.runtimeControl.sync(); pending = command(requests.at(-1), extra); await app.runtimeControl.sync(); };
   t.after(async () => { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   return { app, client, request, requests, results, chains, offer };
 }
@@ -238,4 +244,335 @@ test('fresh remote consent uses existing startup policy and returns success only
   assert.equal(f.app.engine.config.restartScanMode, 'latest'); assert.equal(f.app.engine.config.unfinishedPolicy, 'skip');
   assert.equal(f.results[0].status, 'succeeded');
   assert.equal(f.chains.reduce((n, chain) => n + chain.signed + chain.broadcasts, 0), 0);
+});
+
+for (const mode of ['simulate', 'live']) test(`remote pause stops ${mode} once, without starting live`, async t => {
+  const f = fixture(t); Object.assign(f.engine, { mode, state: 'running', running: true, busy: true });
+  f.offer({ action: 'pause', policy_revision: null }); await f.tick(); await f.tick();
+  assert.equal(f.calls.pauses, 1); assert.equal(f.calls.claims.length, 1); assert.equal(f.calls.starts, 0);
+  assert.equal(f.calls.results[0].status, 'succeeded'); assert.equal(f.engine.state, 'stopped'); assert.equal(f.engine.mode, mode);
+});
+
+test('pause ignores unavailable policy, invalid live settings, pending transactions and energy recovery', async t => {
+  const f = fixture(t, { watchedAddresses: [] });
+  f.store.offer('live', { to: address(3), txid: 'a'.repeat(64), asset: 'TRX', amount: '150' }, f.c, 10);
+  const row = f.store.next('live'); f.store.update(row.id, 'uncertain', { txid: 'b'.repeat(64) });
+  Object.assign(f.engine, { state: 'energy_wait', energyRecovery: {}, energyPolicy: { requireMode: () => { throw new Error('低余额且策略过期'); } } });
+  f.offer({ action: 'pause' }); delete f.state.command.policy_revision;
+  await f.tick();
+  assert.equal(f.calls.pauses, 1); assert.equal(f.calls.starts, 0); assert.equal(f.engine.energyRecovery, null);
+  assert.equal(f.calls.results[0].status, 'succeeded'); assert.equal(f.store.pending()[0].txid, 'b'.repeat(64));
+});
+
+test('pause does not compare policy revisions in claim responses', async t => {
+  const f = fixture(t); f.offer({ action: 'pause', policy_revision: 3 });
+  const claim = f.client.claimCommand;
+  f.client.claimCommand = async (...args) => ({ ...await claim(...args), command: { ...f.state.command, policy_revision: 99 } });
+  await f.tick(); assert.equal(f.calls.pauses, 1); assert.equal(f.calls.results[0].status, 'succeeded');
+});
+
+test('pause refuses expired, oversized, stale instance and stale configuration commands', async t => {
+  for (const extra of [{ instance_id: crypto.randomUUID() }, { config_fingerprint: 'a'.repeat(64) },
+    { created_at: new Date(Date.now() - 120000).toISOString(), expires_at: new Date(Date.now() - 60000).toISOString() },
+    { expires_at: new Date(Date.now() + 120000).toISOString() }]) {
+    const f = fixture(t); f.offer({ action: 'pause', ...extra }); await f.tick();
+    assert.equal(f.calls.pauses, 0); assert.equal(f.calls.claims.length, 0); assert.equal(f.calls.results[0].status, 'failed');
+  }
+});
+
+test('pause cannot be replayed after a process restart with retained metadata', async t => {
+  const f = fixture(t); f.offer({ action: 'pause' });
+  const replacement = new RuntimeControl(f.store, () => f.c, f.engine, { factory: () => f.client, pause: async () => f.calls.pauses++ });
+  await replacement.sync(); await replacement.execution; await replacement.close();
+  assert.equal(f.calls.claims.length, 0); assert.equal(f.calls.pauses, 0);
+});
+
+test('pause never contacts the platform without a valid current binding', async t => {
+  for (const extra of [{ energyTransport: 'local' }, { platformWallet: address(7) }, { platformToken: '' }]) {
+    const f = fixture(t, extra); f.offer({ action: 'pause' }); await f.tick();
+    assert.equal(f.calls.reports.length, 0); assert.equal(f.calls.pauses, 0);
+  }
+});
+
+test('local activity, shutdown and installation blockers prevent pause before claim', async t => {
+  for (const reason of ['本机操作正在进行', '程序正在退出', '正在安装更新']) {
+    const f = fixture(t); f.control.pauseReason = () => reason; f.offer({ action: 'pause' }); await f.tick();
+    assert.equal(f.calls.claims.length, 0); assert.equal(f.calls.pauses, 0); assert.equal(f.calls.results[0].detail, reason);
+  }
+});
+
+test('lost pause claim is durably consumed and never retries the action', async t => {
+  const f = fixture(t); const pending = f.offer({ action: 'pause' });
+  f.client.claimCommand = async () => {
+    f.calls.claims.push({});
+    const independent = new Store(f.dir);
+    assert.equal(independent.getMeta(f.control.commandKey(f.control.binding(), pending)).state, 'claiming'); independent.close();
+    throw new Error('lost claim');
+  };
+  await f.tick(); await f.tick();
+  assert.equal(f.calls.claims.length, 1); assert.equal(f.calls.pauses, 0); assert.equal(f.calls.results[0].status, 'failed');
+});
+
+test('lost pause result is retried without another claim or stop', async t => {
+  const f = fixture(t); f.offer({ action: 'pause' }); const original = f.client.commandResult; let failed = false;
+  f.client.commandResult = async (...args) => { const result = await original(...args); if (!failed) { failed = true; throw new Error('lost result'); } return result; };
+  await f.tick(); f.state.command = null; await f.tick();
+  assert.equal(f.calls.pauses, 1); assert.equal(f.calls.claims.length, 1); assert.equal(f.calls.results.length, 2);
+  assert.deepEqual(f.calls.results[0], f.calls.results[1]);
+});
+
+test('in-flight pause keeps reporting but cannot execute a competing start', async t => {
+  const f = fixture(t); let enter, release;
+  const entered = new Promise(resolve => { enter = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const pause = f.control.pause;
+  f.control.pause = async guard => { enter(); await gate; await pause(guard); };
+  f.offer({ action: 'pause' }); await f.control.sync(); await entered;
+  const execution = f.control.execution;
+  f.offer(); await f.control.sync();
+  assert.equal(f.calls.reports.length, 2); assert.equal(f.calls.claims.length, 1);
+  assert.equal(f.calls.starts, 0); assert.equal(f.calls.results.length, 0);
+  f.state.command = null; release(); await execution;
+  assert.equal(f.calls.pauses, 1); assert.equal(f.calls.results[0].status, 'succeeded');
+});
+
+test('pause rejects local operations and changed binding while claiming', async t => {
+  for (const change of [f => f.control.invalidate(), f => { f.c.sendAmount = '123'; }, f => { f.c.platformToken = 'changed'; }]) {
+    const f = fixture(t); f.offer({ action: 'pause' }); const claim = f.client.claimCommand;
+    f.client.claimCommand = async (...args) => { const result = await claim(...args); change(f); return result; };
+    await f.tick(); assert.equal(f.calls.pauses, 0); assert.equal(f.calls.starts, 0);
+  }
+});
+
+test('pause enforces the original monotonic deadline during claim and stop completion', async t => {
+  const f = fixture(t); f.offer({ action: 'pause' }); const claim = f.client.claimCommand;
+  f.client.claimCommand = async (...args) => { const result = await claim(...args); f.state.clock = 61000; return result; };
+  await f.tick(); assert.equal(f.calls.pauses, 0); assert.match(f.calls.results[0].detail, /过期/);
+  const g = fixture(t); g.offer({ action: 'pause' }); const pause = g.control.pause;
+  g.control.pause = async guard => { await pause(guard); g.state.clock = 61000; };
+  await g.tick(); assert.equal(g.calls.pauses, 1); assert.equal(g.calls.results[0].status, 'failed'); assert.match(g.calls.results[0].detail, /过期/);
+});
+
+test('pause only succeeds after the callback leaves the engine fully idle', async t => {
+  for (const state of [{ state: 'stopping' }, { state: 'stopped', running: true }, { state: 'fault', busy: true }, { state: 'stopped', energyRecovery: {} }]) {
+    const f = fixture(t); f.offer({ action: 'pause' }); f.control.pause = async () => Object.assign(f.engine, state);
+    await f.tick(); assert.equal(f.calls.results[0].status, 'failed'); assert.match(f.calls.results[0].detail, /尚未完全暂停/);
+  }
+});
+
+for (const mode of ['simulate', 'live']) test(`server gracefully pauses ${mode} and keeps background confirmation available`, async t => {
+  const f = await appFixture(t);
+  await f.app.engine.start(mode);
+  const confirmationTimer = f.app.engine.confirmationTimer;
+  await f.offer({ action: 'pause' }); await f.app.runtimeControl.execution;
+  assert.equal(f.results.at(-1).status, 'succeeded'); assert.equal(f.app.engine.state, 'stopped');
+  assert.equal(f.app.engine.running, false); assert.equal(f.app.engine.busy, false); assert.equal(f.app.engine.mode, mode);
+  assert.equal(f.app.engine.confirmationTimer, confirmationTimer);
+  assert.equal(f.chains.reduce((n, chain) => n + chain.signed + chain.broadcasts, 0), 0);
+});
+
+for (const state of ['stopped', 'fault']) test(`server pause is idempotent when already ${state}`, async t => {
+  const f = await appFixture(t); f.app.engine.state = state;
+  await f.offer({ action: 'pause' }); await f.app.runtimeControl.execution;
+  assert.equal(f.results.at(-1).status, 'succeeded'); assert.equal(f.app.engine.state, state);
+});
+
+test('server pause cancels energy recovery despite a paused policy and retains pending transactions', async t => {
+  const f = await appFixture(t), e = f.app.engine;
+  e.state = 'energy_wait'; e.mode = 'live'; e.energyRecoveryAllowed = true; e.energyRecovery = {};
+  e.energyRecoveryTimer = setTimeout(() => assert.fail('recovery must be cancelled'), 60000);
+  const blocked = { ...policy(), enabled: false, low_trx_latched: true, paused_reason: '余额保护' };
+  f.client.policy = async () => blocked; f.client.ack = async () => ({ policy: blocked }); await f.app.energyPolicy.sync();
+  f.app.store.offer('live', { to: address(3), txid: 'a'.repeat(64), asset: 'TRX', amount: '150' }, linked(), 10);
+  const row = f.app.store.next('live'); f.app.store.update(row.id, 'uncertain', { txid: 'b'.repeat(64) });
+  await f.offer({ action: 'pause', policy_revision: null }); await f.app.runtimeControl.execution;
+  assert.equal(f.results.at(-1).status, 'succeeded'); assert.equal(e.energyRecovery, null); assert.equal(e.energyRecoveryTimer, null);
+  assert.equal(e.energyRecoveryAllowed, false); assert.equal(f.app.store.pending()[0].txid, 'b'.repeat(64));
+  assert.ok(e.confirmationTimer);
+});
+
+test('server remote pause interrupts local startup and waits for its preflight before reporting success', async t => {
+  const f = await appFixture(t); let enter, release;
+  const entered = new Promise(resolve => { enter = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const chain = f.app.engine.getChain(linked()), original = chain.preflight.bind(chain);
+  chain.preflight = async () => { enter(); await gate; return original(); };
+  const start = f.request('/api/start', { mode: 'simulate' }); await entered;
+  await f.offer({ action: 'pause' });
+  assert.equal(f.results.length, 0); assert.equal(f.app.engine.running, false);
+  release(); assert.equal((await start).status, 400); await f.app.runtimeControl.execution;
+  assert.equal(f.results.at(-1).status, 'succeeded'); assert.equal(f.app.engine.running, false); assert.equal(f.app.engine.busy, false);
+  assert.equal(f.chains.reduce((n, item) => n + item.signed + item.broadcasts, 0), 0);
+});
+
+test('HTTP start cannot race a remote pause while its final stop is still settling', async t => {
+  const f = await appFixture(t); let enter, release;
+  const entered = new Promise(resolve => { enter = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const stop = f.app.engine.stopAndWait.bind(f.app.engine);
+  f.app.engine.stopAndWait = async () => { await stop(); enter(); await gate; };
+  await f.offer({ action: 'pause' }); await entered;
+  assert.equal(f.app.engine.state, 'stopped'); assert.equal(f.results.length, 0);
+  const response = await f.request('/api/start', { mode: 'simulate' });
+  assert.equal(response.status, 400); assert.match((await response.json()).error, /等待当前处理/);
+  release(); await f.app.runtimeControl.execution;
+  assert.equal(f.app.engine.running, false); assert.equal(f.results.at(-1).status, 'failed');
+  assert.match(f.results.at(-1).detail, /本机操作已变化/);
+});
+
+test('closing while remote pause settles cannot acknowledge a stale success or restart', async t => {
+  const f = await appFixture(t); let enter, release;
+  const entered = new Promise(resolve => { enter = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const stop = f.app.engine.stopAndWait.bind(f.app.engine); let calls = 0;
+  f.app.engine.stopAndWait = async () => { await stop(); if (++calls === 1) { enter(); await gate; } };
+  await f.offer({ action: 'pause' }); await entered;
+  const closing = f.app.close(); release(); await closing;
+  assert.equal(f.app.engine.running, false); assert.equal(f.results.at(-1).status, 'failed');
+});
+
+test('old runtime servers accept the legacy handshake and one same-sequence fallback, then bounded probes recover capabilities', async t => {
+  const f = fixture(t); let modern = false;
+  f.client.runtime = async report => {
+    f.calls.reports.push(structuredClone(report));
+    if (!modern && Object.hasOwn(report, 'supported_actions')) throw Object.assign(new Error('unknown field'), { status: 422 });
+    return { server_time: new Date().toISOString() };
+  };
+  await f.tick(); await f.tick(); await f.tick();
+  assert.deepEqual(f.calls.reports.map(r => [r.sequence, Boolean(r.supported_actions)]), [[1, false], [2, true], [2, false], [3, false]]);
+  assert.equal(f.control.error, '');
+  const probe = f.calls.reports[1], fallback = { ...probe, config_fingerprint: f.calls.reports[2].config_fingerprint }; delete fallback.supported_actions;
+  assert.notEqual(probe.config_fingerprint, fallback.config_fingerprint);
+  assert.deepEqual(f.calls.reports[2], fallback);
+  const legacyFingerprint = fallback.config_fingerprint;
+  f.state.clock = 60000; await f.tick();
+  assert.deepEqual(f.calls.reports.slice(-2).map(r => [r.sequence, Boolean(r.supported_actions)]), [[4, true], [4, false]]);
+  assert.equal(f.calls.reports.at(-1).config_fingerprint, legacyFingerprint);
+  modern = true; f.state.clock = 120000; await f.tick(); await f.tick();
+  assert.deepEqual(f.calls.reports.slice(-2).map(r => [r.sequence, Boolean(r.supported_actions)]), [[5, true], [6, true]]);
+});
+
+test('lost capability acceptance retries identical reports and never falls back on network failure', async t => {
+  const f = fixture(t); await f.tick(); let lost = true;
+  const original = f.client.runtime;
+  f.client.runtime = async report => {
+    const result = await original(report);
+    if (lost) { lost = false; throw new Error('response lost after acceptance'); }
+    return result;
+  };
+  await f.tick(); f.c.sendAmount = '177'; await f.tick();
+  assert.deepEqual(f.calls.reports[1], f.calls.reports[2]);
+  assert.deepEqual(f.calls.reports[2].supported_actions, ['start_live', 'pause']);
+  assert.equal(f.calls.reports[2].sequence, 2); assert.equal(f.control.error, '');
+});
+
+test('rollback after a lost capability response uses a fresh legacy sequence instead of rewriting the accepted report', async t => {
+  const f = fixture(t); await f.tick(); let phase = 'lost';
+  f.client.runtime = async report => {
+    f.calls.reports.push(structuredClone(report));
+    if (phase === 'lost') { phase = 'rollback'; throw new Error('response lost after acceptance'); }
+    if (report.supported_actions) throw Object.assign(new Error('unknown field'), { status: 422 });
+    return { server_time: new Date().toISOString() };
+  };
+  await f.tick(); await f.tick();
+  assert.deepEqual(f.calls.reports[1], f.calls.reports[2]);
+  assert.equal(f.calls.reports[3].sequence, 3); assert.equal(f.calls.reports[3].supported_actions, undefined);
+  assert.equal(f.control.error, '');
+});
+
+test('lost legacy fallback response retries its exact body even when capabilities become available', async t => {
+  const f = fixture(t); await f.tick(); let lost = true;
+  f.client.runtime = async report => {
+    f.calls.reports.push(structuredClone(report));
+    if (report.supported_actions) throw Object.assign(new Error('unknown field'), { status: 422 });
+    if (lost) { lost = false; throw new Error('legacy accepted but response lost'); }
+    return { server_time: new Date().toISOString() };
+  };
+  await f.tick(); f.state.clock = 60000; f.c.sendAmount = '178'; await f.tick();
+  assert.deepEqual(f.calls.reports[2], f.calls.reports[3]);
+  assert.equal(f.calls.reports[3].sequence, 2); assert.equal(f.calls.reports[3].supported_actions, undefined);
+  assert.equal(f.control.error, '');
+});
+
+test('unrelated validation failures never loop and never repeatedly change a legacy report', async t => {
+  const f = fixture(t); await f.tick();
+  f.client.runtime = async report => {
+    f.calls.reports.push(structuredClone(report));
+    throw Object.assign(new Error('invalid sequence'), { status: 422 });
+  };
+  await f.tick(); assert.equal(f.calls.reports.length, 3); assert.match(f.control.error, /invalid sequence/);
+  await f.tick(); assert.equal(f.calls.reports.length, 4); assert.deepEqual(f.calls.reports[2], f.calls.reports[3]);
+});
+
+test('changing a binding resets legacy negotiation and begins again with sequence one', async t => {
+  const f = fixture(t); await f.tick(); await f.tick();
+  f.c.platformToken = 'new-binding-token'; await f.tick(); await f.tick();
+  assert.deepEqual(f.calls.reports.slice(-2).map(r => [r.sequence, Boolean(r.supported_actions)]), [[1, false], [2, true]]);
+  assert.notEqual(f.calls.reports[0].instance_id, f.calls.reports[2].instance_id);
+});
+
+test('server rollback cannot reinterpret a queued pause as live start after the device naturally stops', async t => {
+  const f = fixture(t); Object.assign(f.engine, { state: 'running', running: true, busy: true, mode: 'simulate' });
+  await f.tick(); await f.tick();
+  const oldReport = f.calls.reports.at(-1);
+  let row = command(oldReport, { action: 'pause' });
+  let cancelled = 0;
+  // v1.1.9 cancels mismatched fingerprints before selecting queued commands,
+  // but its command_json hardcodes start_live regardless of the stored action.
+  f.client.runtime = async report => {
+    f.calls.reports.push(structuredClone(report));
+    if (report.supported_actions) throw Object.assign(new Error('old schema'), { status: 422 });
+    if (row.status === 'queued' && row.config_fingerprint !== report.config_fingerprint) { row.status = 'cancelled'; cancelled++; }
+    return { server_time: new Date().toISOString(), command: row.status === 'queued' ? { ...row, action: 'start_live' } : null };
+  };
+  f.client.claimCommand = async () => {
+    f.calls.claims.push({}); row.status = 'claimed';
+    return { execute: true, command: { ...row, action: 'start_live' }, server_time: new Date().toISOString() };
+  };
+  // A run limit or normal completion does not invalidate the config fingerprint.
+  Object.assign(f.engine, { state: 'stopped', running: false, busy: false });
+  assert.equal(f.control.configFingerprint(), oldReport.config_fingerprint);
+  await f.tick();
+  assert.equal(cancelled, 1); assert.equal(row.status, 'cancelled');
+  assert.equal(f.calls.claims.length, 0); assert.equal(f.calls.starts, 0); assert.equal(f.calls.pauses, 0);
+  assert.notEqual(f.control.configFingerprint(), oldReport.config_fingerprint);
+  // Only a new user confirmation against the post-downgrade report can start.
+  row = command(f.calls.reports.at(-1));
+  await f.tick();
+  assert.equal(f.calls.starts, 1); assert.equal(f.calls.claims.length, 1); assert.equal(f.calls.results.at(-1).status, 'succeeded');
+});
+
+test('a lost capability probe on a legacy connection also invalidates old pause permissions before rollback fallback', async t => {
+  const f = fixture(t); let upgraded = false, row = null, acceptedFingerprint;
+  f.client.runtime = async report => {
+    f.calls.reports.push(structuredClone(report));
+    if (report.supported_actions) {
+      if (upgraded) {
+        upgraded = false; acceptedFingerprint = report.config_fingerprint;
+        row = command(report, { action: 'pause' });
+        throw new Error('new server accepted capability but response was lost before rollback');
+      }
+      throw Object.assign(new Error('old schema'), { status: 422 });
+    }
+    if (row?.status === 'queued' && row.config_fingerprint !== report.config_fingerprint) row.status = 'cancelled';
+    return { server_time: new Date().toISOString(), command: row?.status === 'queued' ? { ...row, action: 'start_live' } : null };
+  };
+  await f.tick(); await f.tick();
+  const legacyFingerprint = f.control.configFingerprint();
+  upgraded = true; f.state.clock = 60000; await f.tick();
+  const uncertainReport = f.calls.reports.at(-1);
+  assert.equal(acceptedFingerprint, legacyFingerprint);
+  await f.tick();
+  assert.deepEqual(f.calls.reports.at(-2), uncertainReport);
+  assert.equal(f.calls.reports.at(-1).sequence, uncertainReport.sequence + 1);
+  assert.notEqual(f.control.configFingerprint(), legacyFingerprint);
+  assert.equal(row.status, 'cancelled'); assert.equal(f.calls.claims.length, 0); assert.equal(f.calls.starts, 0);
+});
+
+test('a downgraded server returning an uncancelled old pause as start_live is rejected by the client too', async t => {
+  const f = fixture(t); await f.tick(); await f.tick();
+  const stale = command(f.calls.reports.at(-1), { action: 'start_live' });
+  f.client.runtime = async report => {
+    f.calls.reports.push(structuredClone(report));
+    if (report.supported_actions) throw Object.assign(new Error('old schema'), { status: 422 });
+    return { server_time: new Date().toISOString(), command: stale };
+  };
+  await f.tick();
+  assert.equal(f.calls.claims.length, 0); assert.equal(f.calls.starts, 0); assert.equal(f.calls.results.at(-1).status, 'failed');
 });

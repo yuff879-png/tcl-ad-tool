@@ -12,10 +12,12 @@ const integerOrNull = value => Number.isSafeInteger(value) && value >= 0 ? value
 // and configuration; a reconnect or restart cannot turn it into a schedule.
 class RuntimeControl {
   constructor(store, getConfig, engine, { factory = (origin, token) => new RentalClient(origin, token),
-    startLive, idleReason = () => '', instanceId = crypto.randomUUID(), monotonic = () => performance.now() } = {}) {
+    startLive, pause, idleReason = () => '', pauseReason = idleReason, instanceId = crypto.randomUUID(), monotonic = () => performance.now() } = {}) {
     this.store = store; this.getConfig = getConfig; this.engine = engine; this.factory = factory;
-    this.startLive = startLive; this.idleReason = idleReason; this.instanceId = instanceId; this.monotonic = monotonic;
+    this.startLive = startLive; this.pause = pause; this.idleReason = idleReason; this.pauseReason = pauseReason;
+    this.instanceId = instanceId; this.monotonic = monotonic;
     this.salt = crypto.randomBytes(32); this.generation = 0; this.sequence = 0; this.bindingKey = null; this.pendingReport = null;
+    this.runtimeEstablished = false; this.legacyUntil = 0; this.legacyMode = false; this.pendingReportUncertain = false;
     this.closed = false; this.timer = null; this.pass = null; this.execution = null;
     this.results = new Map(); this.error = ''; this.lastSync = null;
   }
@@ -48,9 +50,9 @@ class RuntimeControl {
     catch (error) { return redact(error.message, this.getConfig()).slice(0, 500); }
     return '';
   }
-  report() {
+  report(sequence = ++this.sequence) {
     const config = effectiveConfig(this.getConfig()), scan = this.engine.scanProgress?.();
-    return { protocol_version: 1, client_version: VERSION, instance_id: this.instanceId, sequence: ++this.sequence,
+    return { protocol_version: 1, supported_actions: ['start_live', 'pause'], client_version: VERSION, instance_id: this.instanceId, sequence,
       state: STATES.has(this.engine.state) ? this.engine.state : 'stopped', mode: this.engine.mode === 'simulate' ? 'simulate' : 'live',
       last_scan_at: scan?.at || null, scan_height: integerOrNull(scan?.height), head_height: integerOrNull(this.engine.headHeight),
       pending_count: this.pendingCount(), config_fingerprint: this.configFingerprint(),
@@ -63,16 +65,18 @@ class RuntimeControl {
   commandKey(binding, command) { return 'runtime-command:' + JSON.stringify([binding.origin, binding.device, command.id]); }
   validateCommand(command, serverTime, requestedAt) {
     const created = Date.parse(command?.created_at), expires = Date.parse(command?.expires_at), server = Date.parse(serverTime);
-    if (!command || !UUID.test(command.id) || command.action !== 'start_live' || command.instance_id !== this.instanceId
-      || command.config_fingerprint !== this.configFingerprint() || !Number.isSafeInteger(command.policy_revision)
-      || command.policy_revision < 0 || !Number.isFinite(created) || !Number.isFinite(expires) || !Number.isFinite(server)
-      || expires <= created || expires - created > 60000 || server < created || expires <= server) throw new Error('启动指令无效或已过期');
+    if (!command || !UUID.test(command.id) || !['start_live', 'pause'].includes(command.action) || command.instance_id !== this.instanceId
+      || command.config_fingerprint !== this.configFingerprint()
+      || (command.action === 'start_live' && (!Number.isSafeInteger(command.policy_revision) || command.policy_revision < 0))
+      || !Number.isFinite(created) || !Number.isFinite(expires) || !Number.isFinite(server)
+      || expires <= created || expires - created > 60000 || server < created || expires <= server) throw new Error('远程指令无效或已过期');
     return requestedAt + Math.min(60000, expires - server);
   }
   assertCurrent(binding, command, deadline) {
     if (this.closed || !this.unchanged(binding) || command.instance_id !== this.instanceId
-      || command.config_fingerprint !== this.configFingerprint()) throw new Error('设备、参数或本机操作已变化，请重新确认启动');
-    if (this.monotonic() >= deadline) throw new Error('启动指令已过期，请重新确认启动');
+      || command.config_fingerprint !== this.configFingerprint()) throw new Error('设备、参数或本机操作已变化，请重新确认');
+    if (this.monotonic() >= deadline) throw new Error('远程指令已过期，请重新确认');
+    if (command.action === 'pause') return;
     const policy = this.engine.energyPolicy;
     if (!policy || policy.value?.revision !== command.policy_revision) throw new Error('平台策略已变化，请重新确认启动');
     policy.requireMode();
@@ -104,24 +108,35 @@ class RuntimeControl {
     try {
       let deadline = this.validateCommand(command, serverTime, requestedAt);
       this.assertCurrent(binding, command, deadline);
-      const blocked = this.startBlockReason();
+      const blocked = command.action === 'pause' ? this.pauseReason() : this.startBlockReason();
       if (blocked) throw new Error(blocked);
       // Durably burn the command before attempting the claim. If its response
-      // is lost, this process must not retry a start using a later response.
+      // is lost, this process must not retry the action using a later response.
       this.store.setMeta(key, { instance_id: this.instanceId, state: 'claiming' });
       const client = this.factory(binding.origin, binding.token), claimAt = this.monotonic();
       const claim = await client.claimCommand(command.id, { instance_id: this.instanceId, config_fingerprint: command.config_fingerprint });
-      if (claim?.execute !== true) throw new Error('平台未授权执行此指令，未启动投放');
-      if (!['id', 'action', 'instance_id', 'config_fingerprint', 'policy_revision', 'expires_at'].every(field => claim.command?.[field] === command[field])) throw new Error('平台领取应答与原指令不一致，未启动投放');
+      if (claim?.execute !== true) throw new Error('平台未授权执行此指令');
+      const fields = ['id', 'action', 'instance_id', 'config_fingerprint', 'expires_at'];
+      if (command.action === 'start_live') fields.push('policy_revision');
+      if (!fields.every(field => claim.command?.[field] === command[field])) throw new Error('平台领取应答与原指令不一致');
       deadline = Math.min(deadline, this.validateCommand(claim.command, claim.server_time, claimAt));
       this.assertCurrent(binding, command, deadline);
-      await this.startLive(() => this.assertCurrent(binding, command, deadline));
-      if (this.engine.state !== 'running' || this.engine.mode !== 'live' || this.engine.running !== true) throw new Error('启动后任务未处于正式投放状态，请查看 TCL 日志');
-      this.rememberResult(binding, command, 'succeeded', '正式投放已启动');
-      this.engine.log('info', '已按平台确认启动正式投放；使用本机当前投放参数');
+      const guard = () => this.assertCurrent(binding, command, deadline);
+      if (command.action === 'pause') {
+        await this.pause(guard);
+        guard();
+        if (!['stopped', 'fault'].includes(this.engine.state) || this.engine.running || this.engine.busy || this.engine.energyRecovery) throw new Error('任务尚未完全暂停，请查看 TCL 日志');
+        this.rememberResult(binding, command, 'succeeded', '任务已暂停；已广播交易继续核查');
+        this.engine.log('info', '已按平台确认暂停任务；后续需重新确认启动');
+      } else {
+        await this.startLive(guard);
+        if (this.engine.state !== 'running' || this.engine.mode !== 'live' || this.engine.running !== true) throw new Error('启动后任务未处于正式投放状态，请查看 TCL 日志');
+        this.rememberResult(binding, command, 'succeeded', '正式投放已启动');
+        this.engine.log('info', '已按平台确认启动正式投放；使用本机当前投放参数');
+      }
     } catch (error) {
       this.rememberResult(binding, command, 'failed', error.message || String(error));
-      this.engine.log('warn', '远程启动未完成：' + redact(error.message || String(error), this.getConfig()));
+      this.engine.log('warn', (command?.action === 'pause' ? '远程暂停未完成：' : '远程启动未完成：') + redact(error.message || String(error), this.getConfig()));
     }
     await this.flushResults();
   }
@@ -136,14 +151,50 @@ class RuntimeControl {
         if (key !== this.bindingKey) {
           if (this.bindingKey !== null) { this.instanceId = crypto.randomUUID(); this.invalidate(); }
           this.bindingKey = key; this.sequence = 0; this.pendingReport = null;
+          this.runtimeEstablished = false; this.legacyUntil = 0; this.legacyMode = false; this.pendingReportUncertain = false;
         }
         const requestedAt = this.monotonic();
         // A newly launched instance must establish sequence 1. Reuse that
         // exact report after a lost response instead of getting stuck at 2.
-        this.pendingReport ||= this.report();
-        const response = await this.factory(binding.origin, binding.token).runtime(this.pendingReport);
+        if (!this.pendingReport) {
+          this.pendingReport = this.report();
+          // Establish sequence 1 using the original protocol before probing
+          // optional capabilities. Old servers reject unknown fields with 422.
+          if (!this.runtimeEstablished || this.monotonic() < this.legacyUntil) delete this.pendingReport.supported_actions;
+        }
+        const client = this.factory(binding.origin, binding.token);
+        const sendReport = async () => {
+          try { return await client.runtime(this.pendingReport); }
+          catch (error) {
+            if (!error.status || error.status >= 500) this.pendingReportUncertain = true;
+            throw error;
+          }
+        };
+        let response;
+        try { response = await sendReport(); }
+        catch (error) {
+          if (error.status !== 422 || !Object.hasOwn(this.pendingReport, 'supported_actions')) throw error;
+          if (!this.unchanged(binding) || this.closed) return;
+          this.legacyUntil = this.monotonic() + 60000;
+          // A rolled-back server serializes every queued action as start_live,
+          // including a previously queued pause. Change the fingerprint before
+          // asking it for commands so those old permissions cannot execute.
+          // Repeated rejected probes on an unchanged legacy server do not
+          // cancel fresh legacy starts. A lost probe response may have enabled
+          // pause on a briefly upgraded server, so treat it as a new downgrade.
+          if (!this.legacyMode || this.pendingReportUncertain) this.invalidate();
+          this.legacyMode = true;
+          // A previous lost response may already have committed this sequence.
+          // The legacy handshake is known to exist, so skipping to the next
+          // sequence is safe and does not rewrite an accepted report.
+          this.pendingReport = this.report(this.pendingReportUncertain ? undefined : this.pendingReport.sequence);
+          delete this.pendingReport.supported_actions;
+          this.pendingReportUncertain = false;
+          response = await sendReport(); // One fallback only; other 422s surface.
+        }
         if (!this.unchanged(binding) || this.closed) return;
-        this.pendingReport = null;
+        if (this.pendingReport.supported_actions) this.legacyMode = false;
+        this.pendingReport = null; this.pendingReportUncertain = false; this.runtimeEstablished = true;
         this.lastSync = new Date().toISOString(); this.error = '';
         await this.flushResults();
         if (response?.command && !this.execution) {

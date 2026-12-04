@@ -102,23 +102,35 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
   engine.startBackgroundConfirmation();
   const token = crypto.randomBytes(32).toString('hex'), instanceId = crypto.randomUUID();
   let confirmation = null, closed = false, closing = false, idleTimer, presence, operation = false, installing = false, closePromise, startPromise;
+  let remotePausing = false, remoteStopCall = false;
   let boundPort;
-  function assertIdle(allowEnergyRecovery = false) { if (installing) throw new Error('正在安装更新，请等待新窗口打开'); if (operation || pool.running || engine.busy || (!allowEnergyRecovery && engine.energyRecovery) || ['running', 'starting', 'stopping'].includes(engine.state)) throw new Error('请先暂停任务或取消自动恢复，等待当前处理完成后再操作'); }
+  function assertIdle(allowEnergyRecovery = false) { if (installing) throw new Error('正在安装更新，请等待新窗口打开'); if (remotePausing || operation || pool.running || engine.busy || (!allowEnergyRecovery && engine.energyRecovery) || ['running', 'starting', 'stopping'].includes(engine.state)) throw new Error('请先暂停任务或取消自动恢复，等待当前处理完成后再操作'); }
   async function exclusive(fn, allowEnergyRecovery = false) { assertIdle(allowEnergyRecovery); operation = true; try { return await fn(); } finally { operation = false; } }
   async function batchOperation(fn) {
-    if (operation || installing || closing || closed || pool.running) throw new Error('其他操作正在进行，请稍后添加批量投放');
+    if (remotePausing || operation || installing || closing || closed || pool.running) throw new Error('其他操作正在进行，请稍后添加批量投放');
     operation = true; try { return await fn(); } finally { operation = false; }
   }
   const runtimeControl = new RuntimeControl(store, () => config, engine, { factory: rentalFactory, instanceId,
-    idleReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : operation || pool.running ? '本机操作正在进行' : '',
+    idleReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : remotePausing || operation || pool.running ? '本机操作正在进行' : '',
+    pauseReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : remotePausing || operation ? '本机操作正在进行' : '',
     startLive: assertCurrent => exclusive(async () => {
       assertCurrent();
       if (store.pending().length || store.unresolvedEnergyOrders().length) throw new Error('存在待确认交易，请先完成核查');
       engine.manualRetry.cancel(); confirmation = null;
       startPromise = engine.start('live', undefined, null, { assertCurrent });
       try { await startPromise; } finally { startPromise = null; }
-    }) });
-  engine.onManualStop = () => runtimeControl.invalidate();
+    }),
+    pause: async assertCurrent => {
+      assertCurrent();
+      const blocked = runtimeControl.pauseReason();
+      if (blocked) throw new Error(blocked);
+      // Keep the lock through every asynchronous stop step, even once the
+      // engine is idle, so a local start cannot race the pause acknowledgement.
+      remotePausing = true; confirmation = null;
+      try { await pause('平台请求暂停，已取消本次启动', true); assertCurrent(); }
+      finally { remotePausing = false; }
+    } });
+  engine.onManualStop = () => { if (!remoteStopCall) runtimeControl.invalidate(); };
   async function createBackup(prefix = '') {
     const folder = path.join(dataDir, 'backups', prefix + new Date().toISOString().replace(/[:.]/g, '-') + '-' + crypto.randomBytes(3).toString('hex'));
     fs.mkdirSync(folder, { recursive: true });
@@ -139,13 +151,21 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
     for await (const chunk of req) { size += chunk.length; if (size > 2 * 1024 * 1024) throw new Error('提交内容超过 2 MB'); chunks.push(chunk); }
     return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
   }
-  async function pause(reason) {
-    runtimeControl.invalidate();
-    if (engine.state === 'starting') engine.fail(new Error(reason || '程序正在关闭，已取消启动'));
-    else engine.stop();
+  async function pause(reason, remote = false) {
+    if (!remote) runtimeControl.invalidate();
+    // Suppress only our synchronous stop calls. Actual local actions during
+    // an await still invalidate this command and keep their priority.
+    const stop = fn => {
+      const previous = remoteStopCall; remoteStopCall = remote;
+      try { return fn(); } finally { remoteStopCall = previous; }
+    };
+    stop(() => {
+      if (engine.state === 'starting') engine.fail(new Error(reason || '程序正在关闭，已取消启动'));
+      else engine.stop();
+    });
     await pool.stop();
     await startPromise?.catch(() => {});
-    await engine.stopAndWait();
+    await stop(() => engine.stopAndWait());
   }
   function close() {
     if (closed) return Promise.resolve();
