@@ -198,7 +198,9 @@ class Store {
     // unique, but a later NEW trigger may offer the same recipient again.
     return this.db.prepare(`UPDATE deliveries SET status='skipped_restart',updated_at=?,dedupe_cleared_at=?,
       detail='按重新启动设置略过：中断前尚未发送；仅允许以后的新交易重新触发'
-      WHERE mode=? AND status='queued' AND txid IS NULL AND source_kind!='manual'`).run(at, at, mode).changes;
+       WHERE mode=? AND status='queued' AND txid IS NULL AND source_kind!='manual'
+       AND NOT EXISTS (SELECT 1 FROM meta WHERE key='delivery-energy-balance-wait:' || deliveries.id
+         AND json_extract(value,'$.active')=1)`).run(at, at, mode).changes;
   }
   update(id, status, values = {}) {
     const allowed = ['txid', 'detail', 'raw_amount', 'wallet'];

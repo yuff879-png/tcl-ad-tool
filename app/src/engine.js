@@ -12,6 +12,9 @@ const REVIEW_FAILURES = new Set(['REVERT', 'BAD_JUMP_DESTINATION', 'OUT_OF_MEMOR
 // This is only a waiting policy for stopping an old local investigation. It is
 // never used as evidence that the transaction expired or was absent on chain.
 const REVIEW_ARCHIVE_WAIT_MS = 24 * 60 * 60 * 1000;
+const BALANCE_WAIT_MESSAGE = '平台可用余额不足，原任务已保留；充值到账后自动继续';
+const balanceWaitKey = id => 'delivery-energy-balance-wait:' + id;
+const energyContextKey = id => 'delivery-energy-submit-context:' + id;
 
 class Engine {
   constructor(store, getConfig, factory, timing = {}) {
@@ -29,6 +32,7 @@ class Engine {
     this.activeDeliveryId = null; this.confirmingIds = new Set(); this.outcomes = new Map();
     this.energyRecovery = null; this.energyRecoveryTimer = null; this.energyRecoveryPass = null;
     this.energyRecoveryAllowed = false;
+    this.balanceQueueBacklog = 0;
     this.manualRetry = new ManualRetry(this);
     this.manualBatches = new ManualBatches(this); this.runId = null;
   }
@@ -157,6 +161,7 @@ class Engine {
         this.log('info', `能量已恢复至 ${checked.resources.energy}，达到门槛 ${config.minEnergy}，自动继续；旧交易不补发，本次已成功 ${this.metrics.sent} 笔`);
       }
       this.energyRecoveryAllowed = mode === 'live' && config.assetType === 'TRC20' && config.autoResumeEnergy;
+      this.balanceQueueBacklog = 0;
       this.running = true; this.state = 'running'; this.lastResourceAt = Date.now();
       this.log('info', `启动策略：${config.maxPerRun ? '本次上限 ' + config.maxPerRun + ' 个地址' : '本次无地址数上限'}；${restartScanMode === 'latest' ? '从最新已确认区块开始' : '接着上次区块扫描'}（${this.height}）；${unfinishedPolicy === 'skip' ? '不补发旧等待队列，已略过 ' + skipped + ' 条' : '补发旧等待队列'}`);
       this.log('info', mode === 'live' ? '正式投放已启动；仅处理已确认区块' : '模拟监听已启动；仅记录命中，不签名、不广播');
@@ -389,7 +394,16 @@ class Engine {
     }
     if (this.config.assetType === 'TRC20' && this.energyPolicy?.linked()) {
       const queued = this.store.db.prepare("SELECT COUNT(*) n FROM deliveries WHERE mode=? AND asset_type='TRC20' AND token=? AND source_kind='scan' AND status='queued'").get(this.mode, this.config.tokenContract).n;
-      if (queued + candidates.length > this.config.maxQueue) { this.resourceWait = '平台等待队列已满，保留当前区块进度'; return false; }
+      if (queued + candidates.length > this.config.maxQueue) {
+        // Only an evidenced balance wait may explain this scan backlog. Keep
+        // that fact until caught up, including after the balance is restored.
+        const waiting = this.store.queued(this.mode, this.config).some(row => {
+          const marker = this.store.getMeta(balanceWaitKey(row.id));
+          try { return marker?.active && this.balanceWaitMatches(row, marker); } catch { return false; }
+        });
+        if (waiting) this.balanceQueueBacklog = this.headHeight;
+        this.resourceWait = '平台等待队列已满，保留当前区块进度'; return false;
+      }
     }
     let offered = 0;
     const scan = { at: new Date().toISOString(), height, mode: this.mode,
@@ -472,6 +486,7 @@ class Engine {
   }
   refreshSent() { this.metrics.sent = [...this.outcomes.values()].filter(value => value === true).length; }
   async sendNext() {
+    if (!this.running) return false;
     if (this.runLimitReached()) return false;
     if (this.mode === 'live' && this.energyPolicy?.linked()) {
       try {
@@ -489,6 +504,12 @@ class Engine {
     const retry = this.mode === 'live' ? this.store.nextRetry(this.config, this.chain.wallet, Date.now(), [...this.confirmingIds]) : null;
     const row = queued?.source_kind === 'manual' && retry?.source_kind !== 'manual' ? queued : retry || queued;
     if (!row || !this.running) return false;
+    const balanceWait = this.store.getMeta(balanceWaitKey(row.id));
+    try {
+      if (balanceWait?.active && !this.balanceWaitMatches(row, balanceWait)) {
+        this.resourceWait = '余额等待任务的原钱包、配置或无感模式已变化，请恢复原设置后继续'; return false;
+      }
+    } catch (error) { if (!error.policyWait) throw error; this.resourceWait = error.message; return false; }
     if (this.config.blacklist.includes(row.address) || row.address === walletAddress(this.config) || this.pool?.ownAddress(row.address)) {
       if (row.txid) this.store.deferRetry(row, Date.now() + 60000);
       else this.store.update(row.id, 'skipped', { detail: '收款地址在黑名单中或是投放钱包本身' });
@@ -534,7 +555,14 @@ class Engine {
         this.store.prepareAttempt(original, prepared, false);
         const row = this.store.get(original.id);
         this.store.exhaustRetry(row);
-        this.store.updateEnergyOrder(row.id, { submitted: 1, txid: prepared.txid, detail: '已记录单次提交；无论响应如何都只查询原订单' });
+        this.store.setMeta(energyContextKey(row.id), { intentId: saved.intent_id,
+          platformOrigin: saved.platform_origin, deviceId: saved.device_id, wallet: prepared.wallet,
+          assetType: row.asset_type, token: row.token, amount: row.amount, rpc: row.rpc, recipient: row.address });
+        const balanceWait = this.store.getMeta(balanceWaitKey(row.id));
+        if (balanceWait) this.store.setMeta(balanceWaitKey(row.id), { ...balanceWait, active: false });
+        this.store.updateEnergyOrder(row.id, { submitted: 1, resolved: 0, txid: prepared.txid,
+          route: null, transaction_status: null, billing_status: null, service_status: null, customer_fee_sun: null,
+          detail: '已记录单次提交；无论响应如何都只查询原订单' });
         this.store.update(row.id, 'uncertain', { detail: '签名交易提交平台，结果待核对；不会本地重发' });
       });
       const row = this.store.get(original.id);
@@ -544,6 +572,8 @@ class Engine {
         this.acceptEnergyOrder(row.id, order);
       } catch (error) {
         this.recordEnergySubmitError(row.id, error);
+        if (error.status === 409 && error.code === 'energy_balance_wait' && error.broadcastStarted === false
+          && this.restoreEnergyBalanceWait(row.id, error.waitProof)) return false;
         if (error.status === 409 && error.code === 'energy_trx_paused' && error.broadcastStarted === false
           && error.admissionId === admitted.admission_id && error.intentId === saved.intent_id) {
           // The gateway durably latched low TRX before reserving or forwarding.
@@ -565,7 +595,8 @@ class Engine {
       }
       return true;
     } catch (error) {
-      this.resourceWait = redact(error.message, this.getConfig());
+      this.resourceWait = error.status === 409 && error.code === 'energy_balance_wait'
+        ? BALANCE_WAIT_MESSAGE : redact(error.message, this.getConfig());
       // Admission/build failures did not reach the broadcast gateway and do not consume retries.
       return false;
     }
@@ -596,11 +627,56 @@ class Engine {
     const message = redact(error.message || String(error), this.getConfig()).slice(0, 500);
     this.store.setMeta(key, { message, at: new Date().toISOString() });
   }
+  balanceWaitMatches(row, waiting) {
+    const c = this.config, current = effectiveConfig(this.getConfig()), saved = this.store.energyOrder(row.id), context = waiting.context;
+    return Boolean(context && c && this.energyPolicy?.linked() && this.energyPolicy.requireMode() === 'seamless'
+      && saved?.intent_id === context.intentId && saved.platform_origin === context.platformOrigin && saved.device_id === context.deviceId
+      && row.asset_type === context.assetType && row.token === context.token && row.amount === context.amount
+      && row.rpc === context.rpc && row.address === context.recipient
+      && [c, current].every(value => value.energyTransport === 'platform' && value.platformUrl === context.platformOrigin
+        && value.platformDeviceId === context.deviceId && value.platformWallet === context.wallet && walletAddress(value) === context.wallet
+        && value.assetType === context.assetType && value.tokenContract === context.token && value.sendAmount === context.amount && value.rpcUrl === context.rpc));
+  }
+  restoreEnergyBalanceWait(id, proof) {
+    const saved = this.store.energyOrder(id), row = this.store.get(id), context = this.store.getMeta(energyContextKey(id));
+    // Only an exact, durable no-forwarding receipt can retire this signature.
+    // Historical failures and independently confirmed/broadcast transactions
+    // never become new automatic work. Manual retries keep their own workflow.
+    if (!proof || proof.code !== 'energy_balance_wait' || proof.broadcast_started !== false
+      || typeof proof.order_id !== 'string' || !proof.order_id || !saved || saved.submitted !== 1 || saved.resolved !== 0
+      || saved.order_id && saved.order_id !== proof.order_id
+      || proof.intent_id !== saved.intent_id || proof.admission_id !== saved.admission_id
+      || typeof proof.txid !== 'string' || !/^[a-f\d]{64}$/i.test(proof.txid)
+      || proof.txid.toLowerCase() !== saved.txid?.toLowerCase() || proof.txid.toLowerCase() !== row?.txid?.toLowerCase()
+      || !['prepared', 'pending', 'uncertain'].includes(row?.status) || !context
+      || context.intentId !== saved.intent_id || context.platformOrigin !== saved.platform_origin || context.deviceId !== saved.device_id
+      || context.wallet !== row.wallet || context.assetType !== row.asset_type || context.token !== row.token
+      || context.amount !== row.amount || context.rpc !== row.rpc || context.recipient !== row.address
+      || this.store.getMeta('delivery-manual-retry:' + id)?.txid === row.txid) return false;
+    this.store.transaction(() => {
+      this.store.attemptStatus(row.txid, 'not_broadcast', '平台已确认余额不足，原许可已撤销且此签名不会广播');
+      this.store.update(id, 'queued', { txid: null, raw_amount: null, wallet: null, detail: BALANCE_WAIT_MESSAGE });
+      this.store.db.prepare('UPDATE delivery_retry SET attempts=0,exhausted=0,retry_after=0 WHERE delivery_id=?').run(id);
+      this.store.updateEnergyOrder(id, { submitted: 0, resolved: 0, txid: null, admission_id: null, order_id: proof.order_id, route: null,
+        transaction_status: 'not_broadcast', billing_status: 'released', service_status: 'not_delivered', customer_fee_sun: '0', detail: BALANCE_WAIT_MESSAGE });
+      this.store.setMeta(balanceWaitKey(id), { active: true, context, proof, at: new Date().toISOString() });
+    });
+    this.outcomes.delete(id); this.refreshSent();
+    if (!this.running) this.manualBatches.holdUnsent();
+    this.resourceWait = BALANCE_WAIT_MESSAGE;
+    return true;
+  }
   acceptEnergyOrder(deliveryId, result) {
     const order = result?.order || result, saved = this.store.energyOrder(deliveryId);
     if (!order || !saved || typeof order.id !== 'string' || !order.id || order.intent_id !== saved.intent_id
       || (saved.order_id && order.id !== saved.order_id) || (order.txid && order.txid.toLowerCase() !== saved.txid?.toLowerCase())
       || (!order.txid && ['complete', 'forwarding', 'pending', 'review'].includes(order.status))) throw new Error('平台返回的订单与原交易不匹配');
+    const manualRetry = this.store.getMeta('delivery-manual-retry:' + deliveryId)?.txid === saved.txid;
+    if (!manualRetry && !order.txid && order.broadcast_started === false && ['cancelled', 'admitted'].includes(order.status)) {
+      const proofs = [order.wait_proof, ...(Array.isArray(order.wait_proofs) ? order.wait_proofs : [])];
+      if (proofs.some(proof => proof?.order_id === order.id && this.restoreEnergyBalanceWait(deliveryId, proof))) return;
+      if (order.balance_waiting === true) throw new Error('余额等待证明与原签名不匹配，保留原交易继续核查');
+    }
     const fee = order.billing_status === 'charged' ? String(order.charge_sun)
       : ['free', 'released'].includes(order.billing_status) ? '0' : null;
     if (fee !== null && !/^\d+$/.test(fee)) throw new Error('平台服务费不是整数 SUN');
@@ -633,7 +709,8 @@ class Engine {
       if (saved.delivery_id === this.activeDeliveryId || saved.platform_origin !== config.platformUrl || saved.device_id !== config.platformDeviceId) continue;
       try {
         const client = this.energyPolicy.client();
-        this.acceptEnergyOrder(saved.delivery_id, saved.order_id ? await client.order(saved.order_id) : await client.byIntent(saved.intent_id));
+        const proof = { admissionId: saved.admission_id, txid: saved.txid };
+        this.acceptEnergyOrder(saved.delivery_id, saved.order_id ? await client.order(saved.order_id, proof) : await client.byIntent(saved.intent_id, proof));
       } catch (error) { this.store.updateEnergyOrder(saved.delivery_id, { detail: redact(error.message, config) + '；继续查询原订单' }); }
     }
   }
@@ -766,15 +843,19 @@ class Engine {
           // cursor and retry; never rewind it or treat this as a send failure.
           if (this.headHeight < this.height) throw new Error('节点已确认高度暂时落后，等待追平');
           if (this.headHeight - this.height > this.config.maxCatchUpBlocks) {
-            if (!capacityDelayed) throw Object.assign(new Error('积压区块超过补扫上限，请暂停后调整设置'), { halt: true });
-            if (!backlogNoted) { backlogNoted = true; this.log('warn', '节点限流期间区块积压，正在按高度逐块补扫，不跳过进度'); }
+            const balanceBacklog = this.balanceQueueBacklog > 0
+              && this.headHeight - Math.max(this.height, this.balanceQueueBacklog) <= this.config.maxCatchUpBlocks;
+            if (!capacityDelayed && !balanceBacklog) throw Object.assign(new Error('积压区块超过补扫上限，请暂停后调整设置'), { halt: true });
+            if (!backlogNoted) { backlogNoted = true; this.log('warn', balanceBacklog
+              ? '余额等待期间队列积压，正在按高度逐块补扫，不跳过进度'
+              : '节点限流期间区块积压，正在按高度逐块补扫，不跳过进度'); }
           }
           // Always read EVERY height after the cursor, even when multiple blocks
           // arrived between polls. Commit a height only with its queued matches.
           const target = Math.min(this.headHeight, this.height + 10);
           for (let h = this.height + 1; h <= target && this.running; h++) { if (await this.scanOne(h)) consecutiveErrors = 0; else break; }
           consecutiveErrors = 0;
-          if (this.height === this.headHeight) { capacityDelayed = false; backlogNoted = false; }
+          if (this.height === this.headHeight) { capacityDelayed = false; backlogNoted = false; this.balanceQueueBacklog = 0; }
         } catch (error) {
           if (error.halt) throw error;
           if (isRateLimitError(error)) { capacityDelayed = true; await this.waitForCapacity(error); continue; }

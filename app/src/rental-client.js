@@ -26,7 +26,8 @@ class RentalClient {
       throw Object.assign(new Error(typeof detail === 'string' ? detail.slice(0, 500) : String(detail.message || detail.code || '平台请求被拒绝')),
         { status: response.status, code: data.code || detail.code, retryAfter: data.retry_after_seconds ?? detail.retry_after_seconds,
           broadcastStarted: data.broadcast_started ?? detail.broadcast_started,
-          admissionId: data.admission_id ?? detail.admission_id, intentId: data.intent_id ?? detail.intent_id });
+          admissionId: data.admission_id ?? detail.admission_id, intentId: data.intent_id ?? detail.intent_id,
+          waitProof: data.wait_proof ?? detail.wait_proof });
     }
     return data;
   }
@@ -39,8 +40,11 @@ class RentalClient {
   commandResult(id, input) { return this.request('commands/' + encodeURIComponent(id) + '/result', input); }
   admit(input) { return this.request('admit', input); }
   submit(input) { return this.request('submit', input); }
-  order(id) { return this.request('orders/' + encodeURIComponent(id) + '?refresh_result=true'); }
-  byIntent(id) { return this.request('orders/by-intent/' + encodeURIComponent(id) + '?refresh_result=true'); }
+  proofQuery(proof) {
+    return proof?.admissionId && proof?.txid ? '&admission_id=' + encodeURIComponent(proof.admissionId) + '&txid=' + encodeURIComponent(proof.txid) : '';
+  }
+  order(id, proof) { return this.request('orders/' + encodeURIComponent(id) + '?refresh_result=true' + this.proofQuery(proof)); }
+  byIntent(id, proof) { return this.request('orders/by-intent/' + encodeURIComponent(id) + '?refresh_result=true' + this.proofQuery(proof)); }
   registerDeliveryWallet(input) { return this.request('deliveries/wallet', input); }
   reportDeliveries(input) { return this.request('deliveries/report', input); }
   disconnect(intentIds = []) { return this.request('disconnect', { intent_ids: intentIds }); }
