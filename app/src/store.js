@@ -128,9 +128,43 @@ class Store {
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(crypto.randomUUID(), mode, candidate.to, candidate.txid,
       candidate.asset, candidate.amount, config.tokenContract, config.sendAmount, 'queued', now, now, blockHeight, config.rpcUrl, config.assetType || 'TRC20', (config.assetType || 'TRC20') + ':' + config.tokenContract).changes > 0;
   }
-  next(mode, config) { return this.db.prepare(`SELECT d.* FROM deliveries d LEFT JOIN manual_batches b ON b.id=d.manual_batch_id
-    WHERE d.mode=? AND d.status='queued' AND COALESCE(b.paused,0)=0 ${config ? 'AND d.asset_type=? AND d.token=?' : ''}
-    ORDER BY (d.source_kind='manual') DESC,b.rowid,d.manual_position,d.created_at,d.rowid LIMIT 1`).get(mode, ...(config ? [config.assetType || 'TRC20', config.tokenContract] : [])); }
+  next(mode, config, dispatch) {
+    const params = [mode, ...(config ? [config.assetType || 'TRC20', config.tokenContract] : [])];
+    const gates = [];
+    if (dispatch) {
+      gates.push(`(s.key IS NULL OR (json_extract(s.value,'$.active')=1
+        AND json_extract(s.value,'$.context.platformOrigin')=? AND json_extract(s.value,'$.context.deviceId')=?
+        AND json_extract(s.value,'$.context.wallet')=? AND d.amount=? AND d.rpc=?
+        AND (json_extract(s.value,'$.nextCheck')<=? OR json_extract(s.value,'$.revision') IS NOT ?)))`);
+      params.push(dispatch.origin ?? null, dispatch.device ?? null, dispatch.wallet ?? null,
+        config.sendAmount, config.rpcUrl, dispatch.now, dispatch.revision ?? null);
+      if (dispatch.skipBalanceWait) gates.push(`NOT EXISTS (SELECT 1 FROM meta w
+        WHERE w.key='delivery-energy-balance-wait:' || d.id AND json_extract(w.value,'$.active')=1)`);
+    }
+    return this.db.prepare(`SELECT d.* FROM deliveries d LEFT JOIN manual_batches b ON b.id=d.manual_batch_id
+      ${dispatch ? "LEFT JOIN meta s ON s.key='delivery-dispatch-wait:' || d.id AND json_extract(s.value,'$.active')=1" : ''}
+      WHERE d.mode=? AND d.status='queued' AND COALESCE(b.paused,0)=0 ${config ? 'AND d.asset_type=? AND d.token=?' : ''}
+      ${gates.length ? 'AND ' + gates.join(' AND ') : ''}
+      ORDER BY (d.source_kind='manual') DESC,b.rowid,d.manual_position,d.created_at,d.rowid LIMIT 1`).get(...params);
+  }
+  hasDispatchWait(mode, config, scanningOnly = false) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM deliveries d JOIN meta s ON s.key='delivery-dispatch-wait:' || d.id
+      LEFT JOIN manual_batches b ON b.id=d.manual_batch_id
+      WHERE d.mode=? AND d.status='queued' AND d.asset_type=? AND d.token=? AND d.amount=? AND d.rpc=?
+        AND COALESCE(b.paused,0)=0 ${scanningOnly ? "AND d.source_kind='scan'" : ''}
+        AND json_extract(s.value,'$.active')=1 AND json_extract(s.value,'$.probe')=0 AND json_extract(s.value,'$.context.platformOrigin')=?
+        AND json_extract(s.value,'$.context.deviceId')=? AND json_extract(s.value,'$.context.wallet')=? LIMIT 1`)
+      .get(mode, config.assetType || 'TRC20', config.tokenContract, config.sendAmount, config.rpcUrl,
+        config.platformUrl, config.platformDeviceId, config.platformWallet));
+  }
+  pendingDispatchCancel(config, activeId, now) {
+    return this.db.prepare(`SELECT d.id FROM deliveries d JOIN meta s ON s.key='delivery-dispatch-wait:' || d.id
+      WHERE d.mode='live' AND d.status IN ('cancelled','skipped') AND d.txid IS NULL AND d.id!=?
+        AND json_extract(s.value,'$.active')=1 AND json_extract(s.value,'$.context.platformOrigin')=?
+        AND json_extract(s.value,'$.context.deviceId')=? AND json_extract(s.value,'$.context.wallet')=?
+        AND COALESCE(json_extract(s.value,'$.cancelAfter'),0)<=? ORDER BY d.updated_at,d.id LIMIT 1`)
+      .get(activeId || '', config.platformUrl, config.platformDeviceId, config.platformWallet, now);
+  }
   queueSummary(mode, config) {
     const rows = this.db.prepare(`SELECT source_kind,COUNT(*) count FROM deliveries WHERE mode=? AND asset_type=? AND token=? AND status='queued' GROUP BY source_kind`)
       .all(mode, config.assetType || 'TRC20', config.tokenContract);
@@ -200,6 +234,8 @@ class Store {
       detail='按重新启动设置略过：中断前尚未发送；仅允许以后的新交易重新触发'
        WHERE mode=? AND status='queued' AND txid IS NULL AND source_kind!='manual'
        AND NOT EXISTS (SELECT 1 FROM meta WHERE key='delivery-energy-balance-wait:' || deliveries.id
+         AND json_extract(value,'$.active')=1)
+       AND NOT EXISTS (SELECT 1 FROM meta WHERE key='delivery-dispatch-wait:' || deliveries.id
          AND json_extract(value,'$.active')=1)`).run(at, at, mode).changes;
   }
   update(id, status, values = {}) {

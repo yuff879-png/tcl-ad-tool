@@ -13,7 +13,8 @@ class RentalClient {
   async request(path, body) {
     const response = await this.transport(this.origin + '/api/energy/device/' + path, {
       method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal: AbortSignal.timeout(this.timeoutMs),
-      headers: { Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(this.token ? { Authorization: 'Bearer ' + this.token } : {}) },
+      headers: { Accept: 'application/json', 'X-Energy-Capabilities': 'dispatch_schedule_v1',
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(this.token ? { Authorization: 'Bearer ' + this.token } : {}) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     // No automatic retries: a lost response can already represent a supplier call.
@@ -27,6 +28,7 @@ class RentalClient {
         { status: response.status, code: data.code || detail.code, retryAfter: data.retry_after_seconds ?? detail.retry_after_seconds,
           broadcastStarted: data.broadcast_started ?? detail.broadcast_started,
           admissionId: data.admission_id ?? detail.admission_id, intentId: data.intent_id ?? detail.intent_id,
+          orderId: data.order_id ?? detail.order_id, nextAt: data.next_at ?? detail.next_at,
           waitProof: data.wait_proof ?? detail.wait_proof });
     }
     return data;
@@ -40,6 +42,11 @@ class RentalClient {
   commandResult(id, input) { return this.request('commands/' + encodeURIComponent(id) + '/result', input); }
   admit(input) { return this.request('admit', input); }
   submit(input) { return this.request('submit', input); }
+  dispatchQueue(id) { return this.request('dispatch-queue/' + encodeURIComponent(id)); }
+  dispatchPresence(id, ready) { return this.request('dispatch-queue/' + encodeURIComponent(id) + '/presence', { ready }); }
+  dispatchOrdinarySubmit(id, input) { return this.request('dispatch-queue/' + encodeURIComponent(id) + '/ordinary-submit', input); }
+  dispatchRetire(id, input) { return this.request('dispatch-queue/' + encodeURIComponent(id) + '/retire', input); }
+  dispatchCancel(id) { return this.request('dispatch-queue/' + encodeURIComponent(id) + '/cancel', {}); }
   proofQuery(proof) {
     return proof?.admissionId && proof?.txid ? '&admission_id=' + encodeURIComponent(proof.admissionId) + '&txid=' + encodeURIComponent(proof.txid) : '';
   }

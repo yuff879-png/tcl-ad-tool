@@ -7,6 +7,10 @@ const TRANSFER_TOPIC = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4d
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function normalizedHex(value) { return String(value || '').replace(/^0x/i, '').replace(/^41(?=[a-f\d]{40}$)/i, '').toLowerCase(); }
+function singleSignatureBandwidth(transaction) {
+  // The raw protobuf excludes the signature field and TRON reserves 64 bytes for results.
+  return utils.transaction.txJsonToPb(transaction).serializeBinary().length + 67 + 64;
+}
 function checkedTransactionExpiration(txid, transaction) {
   const invalid = () => Object.assign(new Error('原交易哈希、原始数据或有效期不匹配，继续保留待核查'), { reviewConflict: true });
   const raw = transaction?.raw_data;
@@ -102,9 +106,11 @@ class Chain {
     const balance = await this.request(() => this.tron.trx.getBalance(this.wallet));
     const resource = await this.request(() => this.tron.trx.getAccountResources(this.wallet));
     if (!Number.isSafeInteger(balance) || !resource || typeof resource !== 'object' || resource.Error) throw new Error('钱包资源查询异常');
+    const stakedBandwidth = Math.max(0, (resource.NetLimit || 0) - (resource.NetUsed || 0));
+    const freeBandwidth = Math.max(0, (resource.freeNetLimit || 0) - (resource.freeNetUsed || 0));
     return { wallet: this.wallet, balanceSun: String(balance), trx: formatUnits(balance, 6),
       energy: Math.max(0, (resource.EnergyLimit || 0) - (resource.EnergyUsed || 0)),
-      bandwidth: Math.max(0, (resource.NetLimit || 0) - (resource.NetUsed || 0)) + Math.max(0, (resource.freeNetLimit || 0) - (resource.freeNetUsed || 0)),
+      bandwidth: stakedBandwidth + freeBandwidth, stakedBandwidth, freeBandwidth,
       checkedAt: new Date().toISOString() };
   }
   tokenCall(address, method, ...args) {
@@ -156,7 +162,18 @@ class Chain {
       candidate.from, candidate.to, candidate.raw);
   }
   signBindingChallenge(message) { return this.tron.trx.signMessageV2(message, this.config.privateKey); }
-  async buildAndSign(row, decimals, { beforeSign = () => {} } = {}) {
+  async transferEnergy(row, rawAmount) {
+    const call = ['transfer(address,uint256)', { callValue: 0 },
+      [{ type: 'address', value: row.address }, { type: 'uint256', value: rawAmount }], this.wallet];
+    try {
+      const estimated = await this.request(() => this.tron.transactionBuilder.estimateEnergy(row.token, ...call));
+      if (estimated.result?.result === true && Number.isSafeInteger(estimated.energy_required) && estimated.energy_required > 0) return estimated.energy_required;
+    } catch (error) { if (isRateLimitError(error)) throw error; }
+    const simulated = await this.request(() => this.tron.transactionBuilder.triggerConstantContract(row.token, ...call));
+    if (simulated.result?.result === true && Number.isSafeInteger(simulated.energy_used) && simulated.energy_used > 0) return simulated.energy_used;
+    throw new Error('节点暂未提供有效交易能量估算');
+  }
+  async buildTransfer(row, decimals) {
     const rawAmount = decimalUnits(row.amount, decimals).toString();
     const built = await this.request(() => this.tron.transactionBuilder.triggerSmartContract(row.token, 'transfer(address,uint256)',
       { feeLimit: Number(decimalUnits(this.config.feeLimitTrx, 6)), callValue: 0 },
@@ -166,9 +183,16 @@ class Chain {
     this.validateTransaction(row, tx, rawAmount);
     if (!Number.isSafeInteger(tx.raw_data.expiration) || tx.raw_data.expiration <= Date.now()
       || tx.raw_data.expiration > Date.now() + 86400000) throw new Error('节点构建的交易有效期异常');
+    return { transaction: tx, rawAmount };
+  }
+  async signTransfer(prepared) {
+    const signed = await this.tron.trx.sign(prepared.transaction, this.config.privateKey);
+    return { signed, txid: signed.txID, rawAmount: prepared.rawAmount, wallet: this.wallet };
+  }
+  async buildAndSign(row, decimals, { beforeSign = () => {} } = {}) {
+    const prepared = await this.buildTransfer(row, decimals);
     beforeSign();
-    const signed = await this.tron.trx.sign(tx, this.config.privateKey);
-    return { signed, txid: signed.txID, rawAmount, wallet: this.wallet };
+    return this.signTransfer(prepared);
   }
   validateTransaction(row, tx, rawAmount) {
     const contracts = tx.raw_data?.contract;
@@ -250,4 +274,4 @@ class Chain {
     return true;
   }
 }
-module.exports = { Chain, RequestQueue, decodeCandidates, transferEvents, normalizedHex, checkedTransactionExpiration, TRANSFER_TOPIC, sleep };
+module.exports = { Chain, RequestQueue, decodeCandidates, transferEvents, normalizedHex, checkedTransactionExpiration, singleSignatureBandwidth, TRANSFER_TOPIC, sleep };
