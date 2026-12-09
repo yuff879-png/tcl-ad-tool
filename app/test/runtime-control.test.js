@@ -8,6 +8,8 @@ const { Engine } = require('../src/engine');
 const { createApp } = require('../src/server');
 const { atomicJson, fingerprint, effectiveConfig } = require('../src/config');
 const { config, address, FakeChain } = require('./fixtures');
+const currentVersion = require('../package.json').version;
+const targetVersion = '99.0.0';
 const linked = extra => config({ energyTransport: 'platform', platformUrl: 'https://energy.example', platformToken: 'runtime-device-secret',
   platformDeviceId: 'runtime-device', platformWallet: address(1), maxPerRun: 0, ...extra });
 const policy = () => ({ device_id: 'runtime-device', wallet_address: address(1), revision: 7, desired_mode: 'local', effective_mode: 'local',
@@ -162,17 +164,17 @@ test('last scan time is persisted only with a successfully committed block and s
   engine.running = false; await engine.close(); await restored.close(); independent.close();
 });
 
-async function appFixture(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcl-runtime-api-')), c = linked(), requests = [], results = [];
+async function appFixture(t, { makeUpdater, remoteUpgrade = false } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcl-runtime-api-')), dir = path.join(root, 'data'), c = linked(), requests = [], results = [];
   atomicJson(path.join(dir, 'config.json'), c);
   let pending;
   const client = { policy: async () => policy(), ack: async () => ({ policy: policy() }),
-    runtime: async report => { requests.push(structuredClone(report)); return { command: pending, server_time: new Date().toISOString() }; },
+    runtime: async report => { requests.push(structuredClone(report)); return { command: pending, server_time: new Date().toISOString(), remote_upgrade_supported: remoteUpgrade }; },
     claimCommand: async () => ({ execute: true, command: pending, server_time: new Date().toISOString() }),
     commandResult: async (id, result) => { results.push({ id, ...result }); return result; } };
   const chains = [];
   const app = await createApp({ dataDir: dir, chainFactory: conf => { const chain = new FakeChain(conf); chains.push(chain); return chain; },
-    rentalFactory: () => client, automaticUpdates: false, automaticRuntime: false });
+    rentalFactory: () => client, automaticUpdates: false, automaticRuntime: false, updater: makeUpdater?.(root) });
   await app.energyPolicy.sync();
   // Exercise actual startup/preflight and its guards, with the scan/send loop
   // replaced so even the synthetic chain cannot send a test transfer.
@@ -184,7 +186,7 @@ async function appFixture(t) {
   const request = (route, body) => fetch(origin + route, { method: 'POST', headers: { Cookie: 'tcl_session=' + app.token,
     Origin: origin, 'X-TCL-Request': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const offer = async (extra = {}) => { pending = null; await app.runtimeControl.sync(); pending = command(requests.at(-1), extra); await app.runtimeControl.sync(); };
-  t.after(async () => { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await app.close(); fs.rmSync(root, { recursive: true, force: true }); });
   return { app, client, request, requests, results, chains, offer };
 }
 
@@ -200,6 +202,122 @@ test('server remote start uses the real live preflight and refuses configuration
   // The local attempt to change parameters invalidates the earlier consent.
   assert.equal(f.app.engine.running, false); assert.equal(f.results[0].status, 'failed');
   assert.equal(f.chains.reduce((n, chain) => n + chain.signed + chain.broadcasts, 0), 0);
+});
+
+function enableUpgrade(f) {
+  const runtime = f.client.runtime;
+  f.client.runtime = async report => ({ ...await runtime(report), remote_upgrade_supported: true });
+  f.control.upgrade = async () => assert.fail('unexpected upgrade');
+}
+
+test('upgrade advertises support on a compatible server and hands off only once after claim', async t => {
+  const f = fixture(t); enableUpgrade(f); await f.tick(); await f.tick();
+  assert.equal(f.calls.reports[0].supported_actions, undefined);
+  assert.deepEqual(f.calls.reports[1].supported_actions, ['start_live', 'pause', 'upgrade']);
+  const installs = [];
+  f.control.upgrade = async (version, guard) => { f.state.clock = 61000; guard(); installs.push(version); };
+  f.offer({ action: 'upgrade', target_version: targetVersion });
+  await f.tick(); await f.tick();
+  assert.deepEqual(installs, [targetVersion]);
+  assert.equal(f.calls.claims.length, 1);
+  assert.equal(f.calls.results.length, 0);
+  assert.equal(f.calls.starts, 0);
+});
+
+test('upgrade rejects a stale process, invalid or nonnewer target, and live or unresolved work', async t => {
+  for (const change of [
+    f => { f.state.command.instance_id = crypto.randomUUID(); },
+    f => { f.state.command.target_version = currentVersion; },
+    f => { f.state.command.target_version = '0.0.1'; },
+    f => { f.state.command.target_version = 'https://example.org/installer.zip'; },
+    f => { f.engine.state = 'running'; },
+    f => { f.engine.energyRecovery = {}; },
+    f => { f.control.pendingCount = () => 1; }
+  ]) {
+    const f = fixture(t); enableUpgrade(f); await f.tick();
+    f.offer({ action: 'upgrade', target_version: targetVersion }); change(f); await f.tick();
+    assert.equal(f.calls.claims.length, 0);
+    assert.equal(f.calls.results[0].status, 'failed');
+    assert.equal(f.calls.starts, 0);
+  }
+});
+
+test('upgrade rejects a changed target from the claim and a stale installer deadline', async t => {
+  const f = fixture(t); enableUpgrade(f); await f.tick();
+  f.offer({ action: 'upgrade', target_version: targetVersion });
+  const claim = f.client.claimCommand;
+  f.client.claimCommand = async (...args) => {
+    const result = await claim(...args);
+    return { ...result, command: { ...result.command, target_version: '100.0.0' } };
+  };
+  await f.tick(); assert.match(f.calls.results.at(-1).detail, /原指令不一致/);
+  f.client.claimCommand = claim;
+  f.control.upgrade = async (version, guard) => { f.state.clock = 900000; guard(); };
+  f.offer({ action: 'upgrade', target_version: targetVersion });
+  await f.tick(); assert.match(f.calls.results.at(-1).detail, /已过期/);
+});
+
+test('rolling back the upgrade protocol preserves pause capability and invalidates old permissions', async t => {
+  const f = fixture(t); enableUpgrade(f); await f.tick(); await f.tick();
+  const stale = f.offer({ action: 'upgrade', target_version: targetVersion });
+  f.client.runtime = async report => {
+    f.calls.reports.push(structuredClone(report));
+    if (report.supported_actions.includes('upgrade')) throw Object.assign(new Error('old schema'), { status: 422 });
+    return { server_time: new Date().toISOString(), command: stale };
+  };
+  await f.tick();
+  assert.deepEqual(f.calls.reports.at(-1).supported_actions, ['start_live', 'pause']);
+  assert.notEqual(stale.config_fingerprint, f.calls.reports.at(-1).config_fingerprint);
+  assert.equal(f.calls.claims.length, 0);
+  f.offer({ action: 'pause' });
+  f.client.runtime = async () => ({ server_time: new Date().toISOString(), command: f.state.command });
+  await f.tick(); assert.equal(f.calls.pauses, 1);
+});
+
+test('server upgrade checks the exact signed channel target, prepares it and uses the existing installer', async t => {
+  const stages = [];
+  const f = await appFixture(t, { remoteUpgrade: true, makeUpdater: root => ({ root,
+    check: async () => { stages.push('check'); return { available: true, latestVersion: targetVersion }; },
+    prepare: async version => { assert.equal(version, targetVersion); stages.push('prepare'); },
+    readyDirectory: async version => { assert.equal(version, targetVersion); stages.push('verify'); return 'verified-fixture'; },
+    launch: async (directory, dataDir) => { assert.equal(directory, 'verified-fixture'); assert.equal(dataDir, path.join(root, 'data')); stages.push('launch'); }
+  }) });
+  await f.offer({ action: 'upgrade', target_version: targetVersion }); await f.app.runtimeControl.execution;
+  assert.deepEqual(stages, ['check', 'prepare', 'verify', 'launch']);
+  assert.equal(f.results.length, 0);
+  assert.equal(f.app.engine.running, false);
+  assert.equal(f.chains.reduce((n, item) => n + item.signed + item.broadcasts, 0), 0);
+});
+
+test('server upgrade fails safely on a channel mismatch or a rejected package', async t => {
+  for (const mismatch of [true, false]) {
+    let prepared = 0;
+    const f = await appFixture(t, { remoteUpgrade: true, makeUpdater: root => ({ root,
+      check: async () => ({ available: true, latestVersion: mismatch ? '98.0.0' : targetVersion }),
+      prepare: async () => { prepared++; throw new Error('更新签名校验失败'); },
+      launch: async () => assert.fail('unverified package launched')
+    }) });
+    await f.offer({ action: 'upgrade', target_version: targetVersion }); await f.app.runtimeControl.execution;
+    assert.equal(prepared, mismatch ? 0 : 1);
+    assert.equal(f.results.at(-1).status, 'failed');
+    assert.match(f.results.at(-1).detail, mismatch ? /未提供所选版本/ : /签名校验失败/);
+  }
+});
+
+test('local start cannot race an in-progress remote update and invalidates the stale installer', async t => {
+  let enter, release;
+  const entered = new Promise(resolve => { enter = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const f = await appFixture(t, { remoteUpgrade: true, makeUpdater: root => ({ root,
+    check: async () => ({ available: true, latestVersion: targetVersion }),
+    prepare: async () => { enter(); await gate; },
+    readyDirectory: async () => 'verified-fixture',
+    launch: async () => assert.fail('stale upgrade launched')
+  }) });
+  await f.offer({ action: 'upgrade', target_version: targetVersion }); await entered;
+  try { assert.equal((await f.request('/api/start', { mode: 'simulate' })).status, 400); }
+  finally { release(); await f.app.runtimeControl.execution; }
+  assert.equal(f.app.engine.running, false);
+  assert.match(f.results.at(-1).detail, /本机操作已变化/);
 });
 
 test('local pause during remote preflight prevents subsequent running and sending', async t => {

@@ -171,12 +171,13 @@ class Updater {
     this.downloadController?.abort();
     await this.downloadPromise?.catch(() => {});
   }
-  async launch(directory, dataDir, ownerPid = process.pid, desktopPid = 0) {
+  async launch(directory, dataDir, ownerPid = process.pid, desktopPid = 0, assertCurrent = () => {}) {
     const progress = this.progressFactory({ directory, version: this.prepared?.version || this.release?.version || '', ownerPid: process.pid });
     progress.set('verifying', { detail: '更新包已下载。正在准备安装进度窗口。' });
     await progress.startWindow({ scriptRoot: directory });
     let child;
     try {
+      assertCurrent();
       child = this.spawnProcess(path.join(directory, 'node.exe'), ['--disable-warning=ExperimentalWarning', path.join(directory, 'src/update-worker.js'),
         this.root, dataDir, String(ownerPid), String(desktopPid), progress.directory, progress.runId], { detached: true, windowsHide: true, stdio: 'ignore' });
       await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });

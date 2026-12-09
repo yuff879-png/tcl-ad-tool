@@ -2,9 +2,13 @@
 const crypto = require('node:crypto');
 const { RentalClient, platformOrigin } = require('./rental-client');
 const { effectiveConfig, walletAddress, redact, validate } = require('./config');
+const { compareVersions } = require('./updater');
 const VERSION = require('../package.json').version;
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const STATES = new Set(['stopped', 'starting', 'running', 'stopping', 'fault', 'energy_wait']);
+const ACTIONS = ['start_live', 'pause'];
+const COMMAND_LABELS = { start_live: '启动', pause: '暂停', upgrade: '升级' };
+const UPGRADE_TIMEOUT_MS = 15 * 60 * 1000;
 const integerOrNull = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
 // Runtime reports never contain keys, signed transactions or watched addresses.
@@ -12,12 +16,13 @@ const integerOrNull = value => Number.isSafeInteger(value) && value >= 0 ? value
 // and configuration; a reconnect or restart cannot turn it into a schedule.
 class RuntimeControl {
   constructor(store, getConfig, engine, { factory = (origin, token) => new RentalClient(origin, token),
-    startLive, pause, idleReason = () => '', pauseReason = idleReason, instanceId = crypto.randomUUID(), monotonic = () => performance.now() } = {}) {
+    startLive, pause, upgrade, idleReason = () => '', pauseReason = idleReason, instanceId = crypto.randomUUID(), monotonic = () => performance.now() } = {}) {
     this.store = store; this.getConfig = getConfig; this.engine = engine; this.factory = factory;
-    this.startLive = startLive; this.pause = pause; this.idleReason = idleReason; this.pauseReason = pauseReason;
+    this.startLive = startLive; this.pause = pause; this.upgrade = upgrade; this.idleReason = idleReason; this.pauseReason = pauseReason;
     this.instanceId = instanceId; this.monotonic = monotonic;
     this.salt = crypto.randomBytes(32); this.generation = 0; this.sequence = 0; this.bindingKey = null; this.pendingReport = null;
     this.runtimeEstablished = false; this.legacyUntil = 0; this.legacyMode = false; this.pendingReportUncertain = false;
+    this.serverUpgrade = false;
     this.closed = false; this.timer = null; this.pass = null; this.execution = null;
     this.results = new Map(); this.error = ''; this.lastSync = null;
   }
@@ -50,9 +55,18 @@ class RuntimeControl {
     catch (error) { return redact(error.message, this.getConfig()).slice(0, 500); }
     return '';
   }
+  upgradeBlockReason() {
+    if (this.closed) return '程序正在退出';
+    const reason = this.idleReason();
+    if (reason) return reason;
+    if (!['stopped', 'fault'].includes(this.engine.state) || this.engine.running || this.engine.busy || this.engine.energyRecovery) return '请先暂停 TCL 并取消自动恢复';
+    if (this.pendingCount()) return '存在待确认交易，请先完成核查';
+    return '';
+  }
   report(sequence = ++this.sequence) {
     const config = effectiveConfig(this.getConfig()), scan = this.engine.scanProgress?.();
-    return { protocol_version: 1, supported_actions: ['start_live', 'pause'], client_version: VERSION, instance_id: this.instanceId, sequence,
+    return { protocol_version: 1, supported_actions: this.serverUpgrade && this.upgrade ? [...ACTIONS, 'upgrade'] : [...ACTIONS],
+      client_version: VERSION, instance_id: this.instanceId, sequence,
       state: STATES.has(this.engine.state) ? this.engine.state : 'stopped', mode: this.engine.mode === 'simulate' ? 'simulate' : 'live',
       last_scan_at: scan?.at || null, scan_height: integerOrNull(scan?.height), head_height: integerOrNull(this.engine.headHeight),
       pending_count: this.pendingCount(), config_fingerprint: this.configFingerprint(),
@@ -65,18 +79,21 @@ class RuntimeControl {
   commandKey(binding, command) { return 'runtime-command:' + JSON.stringify([binding.origin, binding.device, command.id]); }
   validateCommand(command, serverTime, requestedAt) {
     const created = Date.parse(command?.created_at), expires = Date.parse(command?.expires_at), server = Date.parse(serverTime);
-    if (!command || !UUID.test(command.id) || !['start_live', 'pause'].includes(command.action) || command.instance_id !== this.instanceId
+    if (!command || !UUID.test(command.id) || typeof command.action !== 'string'
+      || !Object.hasOwn(COMMAND_LABELS, command.action) || command.instance_id !== this.instanceId
       || command.config_fingerprint !== this.configFingerprint()
       || (command.action === 'start_live' && (!Number.isSafeInteger(command.policy_revision) || command.policy_revision < 0))
       || !Number.isFinite(created) || !Number.isFinite(expires) || !Number.isFinite(server)
       || expires <= created || expires - created > 60000 || server < created || expires <= server) throw new Error('远程指令无效或已过期');
+    if (command.action === 'upgrade' && (!this.serverUpgrade || !this.upgrade || typeof command.target_version !== 'string'
+      || compareVersions(command.target_version, VERSION) <= 0)) throw new Error('远程升级目标版本必须高于当前版本');
     return requestedAt + Math.min(60000, expires - server);
   }
   assertCurrent(binding, command, deadline) {
     if (this.closed || !this.unchanged(binding) || command.instance_id !== this.instanceId
       || command.config_fingerprint !== this.configFingerprint()) throw new Error('设备、参数或本机操作已变化，请重新确认');
     if (this.monotonic() >= deadline) throw new Error('远程指令已过期，请重新确认');
-    if (command.action === 'pause') return;
+    if (command.action !== 'start_live') return;
     const policy = this.engine.energyPolicy;
     if (!policy || policy.value?.revision !== command.policy_revision) throw new Error('平台策略已变化，请重新确认启动');
     policy.requireMode();
@@ -108,7 +125,8 @@ class RuntimeControl {
     try {
       let deadline = this.validateCommand(command, serverTime, requestedAt);
       this.assertCurrent(binding, command, deadline);
-      const blocked = command.action === 'pause' ? this.pauseReason() : this.startBlockReason();
+      const blocked = command.action === 'pause' ? this.pauseReason()
+        : command.action === 'upgrade' ? this.upgradeBlockReason() : this.startBlockReason();
       if (blocked) throw new Error(blocked);
       // Durably burn the command before attempting the claim. If its response
       // is lost, this process must not retry the action using a later response.
@@ -118,6 +136,7 @@ class RuntimeControl {
       if (claim?.execute !== true) throw new Error('平台未授权执行此指令');
       const fields = ['id', 'action', 'instance_id', 'config_fingerprint', 'expires_at'];
       if (command.action === 'start_live') fields.push('policy_revision');
+      if (command.action === 'upgrade') fields.push('target_version');
       if (!fields.every(field => claim.command?.[field] === command[field])) throw new Error('平台领取应答与原指令不一致');
       deadline = Math.min(deadline, this.validateCommand(claim.command, claim.server_time, claimAt));
       this.assertCurrent(binding, command, deadline);
@@ -128,6 +147,10 @@ class RuntimeControl {
         if (!['stopped', 'fault'].includes(this.engine.state) || this.engine.running || this.engine.busy || this.engine.energyRecovery) throw new Error('任务尚未完全暂停，请查看 TCL 日志');
         this.rememberResult(binding, command, 'succeeded', '任务已暂停；已广播交易继续核查');
         this.engine.log('info', '已按平台确认暂停任务；后续需重新确认启动');
+      } else if (command.action === 'upgrade') {
+        // The original deadline governs the claim. Installation can take
+        // longer and only the replacement process can confirm success.
+        await this.upgrade(command.target_version, () => this.assertCurrent(binding, command, claimAt + UPGRADE_TIMEOUT_MS));
       } else {
         await this.startLive(guard);
         if (this.engine.state !== 'running' || this.engine.mode !== 'live' || this.engine.running !== true) throw new Error('启动后任务未处于正式投放状态，请查看 TCL 日志');
@@ -136,7 +159,8 @@ class RuntimeControl {
       }
     } catch (error) {
       this.rememberResult(binding, command, 'failed', error.message || String(error));
-      this.engine.log('warn', (command?.action === 'pause' ? '远程暂停未完成：' : '远程启动未完成：') + redact(error.message || String(error), this.getConfig()));
+      const label = Object.hasOwn(COMMAND_LABELS, command.action) ? COMMAND_LABELS[command.action] : '操作';
+      this.engine.log('warn', `远程${label}未完成：` + redact(error.message || String(error), this.getConfig()));
     }
     await this.flushResults();
   }
@@ -152,6 +176,7 @@ class RuntimeControl {
           if (this.bindingKey !== null) { this.instanceId = crypto.randomUUID(); this.invalidate(); }
           this.bindingKey = key; this.sequence = 0; this.pendingReport = null;
           this.runtimeEstablished = false; this.legacyUntil = 0; this.legacyMode = false; this.pendingReportUncertain = false;
+          this.serverUpgrade = false;
         }
         const requestedAt = this.monotonic();
         // A newly launched instance must establish sequence 1. Reuse that
@@ -170,8 +195,20 @@ class RuntimeControl {
             throw error;
           }
         };
+        const sendCompatibleReport = async () => {
+          try { return await sendReport(); }
+          catch (error) {
+            if (error.status !== 422 || !this.pendingReport.supported_actions?.includes('upgrade')) throw error;
+            if (!this.unchanged(binding) || this.closed) return;
+            this.serverUpgrade = false;
+            this.invalidate();
+            this.pendingReport = this.report(this.pendingReportUncertain ? undefined : this.pendingReport.sequence);
+            this.pendingReportUncertain = false;
+            return sendReport();
+          }
+        };
         let response;
-        try { response = await sendReport(); }
+        try { response = await sendCompatibleReport(); }
         catch (error) {
           if (error.status !== 422 || !Object.hasOwn(this.pendingReport, 'supported_actions')) throw error;
           if (!this.unchanged(binding) || this.closed) return;
@@ -194,6 +231,7 @@ class RuntimeControl {
         }
         if (!this.unchanged(binding) || this.closed) return;
         if (this.pendingReport.supported_actions) this.legacyMode = false;
+        this.serverUpgrade = response?.remote_upgrade_supported === true;
         this.pendingReport = null; this.pendingReportUncertain = false; this.runtimeEstablished = true;
         this.lastSync = new Date().toISOString(); this.error = '';
         await this.flushResults();

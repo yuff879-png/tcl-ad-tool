@@ -239,6 +239,23 @@ test('installer launch waits for both a visible progress window and worker owner
   assert.equal(readState(progress.directory, progress.runId).ownerPid, child.pid);
 });
 
+test('an expired remote permission while opening the progress window never spawns an installer', async t => {
+  const { createProgress, readState } = require('../src/update-progress');
+  let progress, expired = false;
+  const { updater, directories } = downloadFixture(t, async () => new Response(bytes), {
+    progressFactory: options => {
+      progress = createProgress(options);
+      progress.startWindow = async () => { expired = true; };
+      return progress;
+    },
+    spawnProcess: () => assert.fail('expired permission launched an installer'),
+  });
+  const directory = await updater.prepare(release.version); directories.add(directory);
+  const guard = () => { if (expired) throw new Error('远程指令已过期'); };
+  await assert.rejects(updater.launch(directory, path.join(updater.root, 'data'), process.pid, 0, guard), /远程指令已过期/);
+  assert.equal(readState(progress.directory, progress.runId).status, 'failed');
+});
+
 test('worker exit before ownership is an installation error rather than permission to close the old app', async t => {
   const { createProgress, readState } = require('../src/update-progress'); let progress;
   const { updater, directories } = downloadFixture(t, async () => new Response(bytes), {

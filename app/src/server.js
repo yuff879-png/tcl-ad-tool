@@ -102,7 +102,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
   engine.startBackgroundConfirmation();
   const token = crypto.randomBytes(32).toString('hex'), instanceId = crypto.randomUUID();
   let confirmation = null, closed = false, closing = false, idleTimer, presence, operation = false, installing = false, closePromise, startPromise;
-  let remotePausing = false, remoteStopCall = false;
+  let remotePausing = false, remoteStopCall = false, remoteUpgrading = false;
   let boundPort;
   function assertIdle(allowEnergyRecovery = false) { if (installing) throw new Error('正在安装更新，请等待新窗口打开'); if (remotePausing || operation || pool.running || engine.busy || (!allowEnergyRecovery && engine.energyRecovery) || ['running', 'starting', 'stopping'].includes(engine.state)) throw new Error('请先暂停任务或取消自动恢复，等待当前处理完成后再操作'); }
   async function exclusive(fn, allowEnergyRecovery = false) { assertIdle(allowEnergyRecovery); operation = true; try { return await fn(); } finally { operation = false; } }
@@ -110,6 +110,28 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
     if (remotePausing || operation || installing || closing || closed || pool.running) throw new Error('其他操作正在进行，请稍后添加批量投放');
     operation = true; try { return await fn(); } finally { operation = false; }
   }
+  const installRoot = () => path.resolve(dataDir) === path.join(path.resolve(updater.root || ROOT), 'data');
+  const upgrade = installRoot() ? (version, assertCurrent) => exclusive(async () => {
+    function assertReady() {
+      assertCurrent();
+      if (closing || closed || engine.running || engine.busy || engine.energyRecovery || !['stopped', 'fault'].includes(engine.state))
+        throw new Error('TCL 正在退出或有操作未完成，无法远程升级');
+      if (store.pending().length || store.unresolvedEnergyOrders().length) throw new Error('存在待确认交易，请先完成核查');
+    }
+    assertReady();
+    remoteUpgrading = true;
+    updater.stopAutomaticChecks?.();
+    try {
+      const update = await updater.check();
+      assertReady();
+      if (!update.available || update.latestVersion !== version) throw new Error('签名更新通道当前未提供所选版本');
+      await updater.prepare(version);
+      await installUpdate(version, assertReady);
+    } finally {
+      remoteUpgrading = false;
+      if (automaticUpdates && !installing && !closing && !closed) updater.startAutomaticChecks();
+    }
+  }) : undefined;
   const runtimeControl = new RuntimeControl(store, () => config, engine, { factory: rentalFactory, instanceId,
     idleReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : remotePausing || operation || pool.running ? '本机操作正在进行' : '',
     pauseReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : remotePausing || operation ? '本机操作正在进行' : '',
@@ -129,7 +151,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
       remotePausing = true; confirmation = null;
       try { await pause('平台请求暂停，已取消本次启动', true); assertCurrent(); }
       finally { remotePausing = false; }
-    } });
+    }, upgrade });
   engine.onManualStop = () => { if (!remoteStopCall) runtimeControl.invalidate(); };
   async function createBackup(prefix = '') {
     const folder = path.join(dataDir, 'backups', prefix + new Date().toISOString().replace(/[:.]/g, '-') + '-' + crypto.randomBytes(3).toString('hex'));
@@ -167,6 +189,16 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
     await startPromise?.catch(() => {});
     await stop(() => engine.stopAndWait());
   }
+  async function installUpdate(version, assertCurrent) {
+    const directory = await updater.readyDirectory(version);
+    assertCurrent?.();
+    await updater.launch(directory, dataDir, process.pid, desktop?.pid || 0, assertCurrent);
+    installing = true;
+    desktop?.onInstalling?.();
+    engine.log('info', '已验证更新包，即将退出并安装；更新后保持暂停');
+    setTimeout(() => close().catch(() => {}), 200);
+    return { ok: true, version };
+  }
   function close() {
     if (closed) return Promise.resolve();
     if (closePromise) return closePromise;
@@ -174,6 +206,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
     closePromise = (async () => {
       const remoteClosed = runtimeControl.close();
       presence?.stop(); clearInterval(idleTimer); updater.stopAutomaticChecks?.();
+      if (remoteUpgrading) await updater.stopDownload?.();
       // Stop immediately, then let any in-flight preflight/config/backup finish.
       await pause();
       while (operation) await new Promise(resolve => setTimeout(resolve, 25));
@@ -284,23 +317,19 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
             try { lastResult = JSON.parse(fs.readFileSync(path.join(dataDir, 'update-result.json'), 'utf8')); } catch { /* No previous update. */ }
             result = { ...updater.snapshot(), lastResult }; break;
           }
-          case 'POST /api/update/check': if (installing) throw new Error('正在安装更新，请等待新窗口打开'); result = await updater.check(); break;
+          case 'POST /api/update/check':
+            if (installing || remoteUpgrading) throw new Error('正在处理更新，请稍候');
+            result = await updater.check(); break;
           case 'POST /api/update/download': {
-            if (installing) throw new Error('正在安装更新，请等待新窗口打开');
+            if (installing || remoteUpgrading) throw new Error('正在处理更新，请稍候');
             result = updater.startDownload(input.version); break;
           }
           case 'POST /api/update/install': {
             result = await exclusive(async () => {
               if (input.confirmed !== true) throw new Error('请确认安装更新');
-              if (path.resolve(dataDir) !== path.join(path.resolve(updater.root || ROOT), 'data')) throw new Error('测试或自定义数据目录不支持在线安装');
+              if (!installRoot()) throw new Error('测试或自定义数据目录不支持在线安装');
               engine.cancelEnergyRecovery('准备安装更新，已取消自动恢复；更新后保持暂停');
-              const directory = await updater.readyDirectory(input.version);
-              await updater.launch(directory, dataDir, process.pid, desktop?.pid || 0);
-              installing = true;
-              desktop?.onInstalling?.();
-              engine.log('info', '已验证更新包，即将退出并安装；更新后保持暂停');
-              setTimeout(() => close().catch(() => {}), 200);
-              return { ok: true, version: input.version };
+              return installUpdate(input.version);
             }, true); break;
           }
           case 'POST /api/config': {
@@ -341,6 +370,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
             result = engine.snapshot(); break;
           }
           case 'POST /api/stop':
+            if (remoteUpgrading && !installing) await updater.stopDownload?.();
             if ((runtimeControl.execution || engine.manualBatches.starting) && engine.state === 'starting') engine.fail(new Error('本机已暂停，取消本次启动'));
             else engine.stop();
             await pool.stop(); result = engine.snapshot(); break;
