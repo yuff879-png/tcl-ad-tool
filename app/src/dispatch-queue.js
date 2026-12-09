@@ -1,7 +1,6 @@
 'use strict';
 const { decimalUnits, effectiveConfig, formatUnits, redact, walletAddress } = require('./config');
 const { waitError } = require('./energy-policy');
-const { singleSignatureBandwidth } = require('./chain');
 
 const DISPATCH_WAIT = '等待投放';
 const RECHECK_MS = 5000;
@@ -135,10 +134,7 @@ class DispatchQueue {
     const resources = await chain.resources();
     e.wallet = resources; e.lastResourceAt = Date.now();
     e.checkFunds(resources, balance, signingConfig, rawAmount, { requireEnergy: false });
-    const bandwidth = Math.max(resources.stakedBandwidth, resources.freeBandwidth);
-    if (!Number.isSafeInteger(bandwidth) || bandwidth <= c.bandwidthMargin) throw waitError('等待钱包带宽充足');
     const unsigned = await chain.buildTransfer(row, token.decimals);
-    if (bandwidth < singleSignatureBandwidth(unsigned.transaction) + c.bandwidthMargin) throw waitError('等待本笔交易带宽充足');
     if (!routeCurrent()) return false;
 
     const presence = { client, intent: saved.intent_id };

@@ -155,7 +155,7 @@ test('dispatch client negotiates capability and parses wait without exposing it 
     && error.nextAt === '2026-12-10T04:00:00Z' && error.broadcastStarted === false);
 });
 
-test('unsigned overflow survives restart and sends exactly once through ordinary relay with original intent', async t => {
+test('unsigned overflow survives restart and submits once through ordinary relay even with little bandwidth', async t => {
   const f = await fixture(t), { row, saved } = await f.hold();
   assert.equal(f.signatures, 0);
   assert.equal(f.store.get(row.id).status, 'queued');
@@ -165,6 +165,8 @@ test('unsigned overflow survives restart and sends exactly once through ordinary
   assert.equal(await f.engine.sendNext(), false);
   f.ready(saved);
   await f.engine.start('live');
+  f.staked = 0;
+  f.free = 104;
   assert.equal((await f.engine.sendNext()), true);
   assert.equal(await f.engine.sendNext(), false);
   assert.equal(f.store.energyOrder(row.id).intent_id, saved.intent_id);
@@ -225,23 +227,20 @@ test('lost unsigned response cannot bypass server hold during mode change', asyn
   assert.equal(f.ordinary.length, 1);
 });
 
-test('ordinary relay waits for actual energy, a sufficient bandwidth pool, and a current permit', async t => {
+test('ordinary relay waits for actual energy and a current permit even with zero bandwidth', async t => {
   const f = await fixture(t), { row, saved } = await f.hold();
   f.ready(saved);
   f.energy = 500;
+  f.staked = f.free = 0;
   assert.equal(await f.engine.sendNext(), false);
   assert.equal(f.permits, 1);
   assert.equal(f.presences[0].ready, true);
   assert.equal(f.signatures, 0);
   f.energy = 100000;
-  f.staked = f.free = 200;
-  f.ready(saved);
-  assert.equal(await f.engine.sendNext(), false);
-  assert.equal(f.signatures, 0);
-  f.staked = 500;
   f.permitSeconds = -1;
   f.ready(saved);
   assert.equal(await f.engine.sendNext(), false);
+  assert.equal(f.permits, 2);
   assert.equal(f.signatures, 0);
   assert.equal(f.store.get(row.id).status, 'queued');
   assert.equal(f.ordinary.length, 0);

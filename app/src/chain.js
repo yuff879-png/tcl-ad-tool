@@ -7,10 +7,6 @@ const TRANSFER_TOPIC = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4d
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function normalizedHex(value) { return String(value || '').replace(/^0x/i, '').replace(/^41(?=[a-f\d]{40}$)/i, '').toLowerCase(); }
-function singleSignatureBandwidth(transaction) {
-  // The raw protobuf excludes the signature field and TRON reserves 64 bytes for results.
-  return utils.transaction.txJsonToPb(transaction).serializeBinary().length + 67 + 64;
-}
 function checkedTransactionExpiration(txid, transaction) {
   const invalid = () => Object.assign(new Error('原交易哈希、原始数据或有效期不匹配，继续保留待核查'), { reviewConflict: true });
   const raw = transaction?.raw_data;
@@ -274,4 +270,4 @@ class Chain {
     return true;
   }
 }
-module.exports = { Chain, RequestQueue, decodeCandidates, transferEvents, normalizedHex, checkedTransactionExpiration, singleSignatureBandwidth, TRANSFER_TOPIC, sleep };
+module.exports = { Chain, RequestQueue, decodeCandidates, transferEvents, normalizedHex, checkedTransactionExpiration, TRANSFER_TOPIC, sleep };
