@@ -13,7 +13,7 @@ class RentalClient {
   async request(path, body) {
     const response = await this.transport(this.origin + '/api/energy/device/' + path, {
       method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal: AbortSignal.timeout(this.timeoutMs),
-      headers: { Accept: 'application/json', 'X-Energy-Capabilities': 'dispatch_schedule_v1',
+      headers: { Accept: 'application/json', 'X-Energy-Capabilities': 'dispatch_schedule_v1, dispatch_pipeline_v1',
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(this.token ? { Authorization: 'Bearer ' + this.token } : {}) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });

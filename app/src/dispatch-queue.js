@@ -119,8 +119,12 @@ class DispatchQueue {
   }
   async sendOrdinary(row, saved, client, item) {
     const e = this.engine, policy = e.energyPolicy.value, c = e.config;
-    const routeCurrent = () => e.running && e.energyPolicy.requireMode() === 'local'
-      && e.energyPolicy.value.revision === policy.revision && this.matches(row, saved, item);
+    const routeCurrent = () => {
+      if (!e.running || e.energyPolicy.requireMode() !== 'local' || e.energyPolicy.value.revision !== policy.revision
+        || !this.matches(row, saved, item)) return false;
+      const pending = this.store.pending();
+      return e.ordinaryPipelineReady(this.store.unresolvedEnergyOrders(), pending) && !e.ordinarySlotsExhausted(pending);
+    };
     const token = e.preflightResult.token;
     const localFee = decimalUnits(c.feeLimitTrx, 6), platformFee = BigInt(policy.max_fee_limit_sun);
     if (platformFee <= 0n) throw waitError('平台暂未提供有效平台费用上限');

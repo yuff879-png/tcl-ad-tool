@@ -16,6 +16,8 @@ const REVIEW_ARCHIVE_WAIT_MS = 24 * 60 * 60 * 1000;
 const BALANCE_WAIT_MESSAGE = '平台可用余额不足，原任务已保留；充值到账后自动继续';
 const balanceWaitKey = id => 'delivery-energy-balance-wait:' + id;
 const energyContextKey = id => 'delivery-energy-submit-context:' + id;
+const sameTxid = (left, right) => typeof left === 'string' && /^[a-f\d]{64}$/i.test(left)
+  && typeof right === 'string' && left.toLowerCase() === right.toLowerCase();
 
 class Engine {
   constructor(store, getConfig, factory, timing = {}) {
@@ -498,15 +500,48 @@ class Engine {
     }
   }
   refreshSent() { this.metrics.sent = [...this.outcomes.values()].filter(value => value === true).length; }
+  ordinaryPipelineReady(orders, pending) {
+    if (!orders.length) return true;
+    const policy = this.energyPolicy.value;
+    if (this.config.assetType !== 'TRC20' || this.energyPolicy.lastError || !Array.isArray(policy?.capabilities)
+      || !policy.capabilities.includes('dispatch_pipeline_v1')) return false;
+    const orderIds = new Set(orders.map(order => order.delivery_id));
+    if (pending.some(row => !orderIds.has(row.id))) return false;
+    return orders.every(order => {
+      const row = this.store.get(order.delivery_id), context = this.store.getMeta(energyContextKey(order.delivery_id));
+      const accepted = context?.ordinaryAcceptance;
+      return accepted?.eligible === true && accepted.orderId === order.order_id && sameTxid(accepted.txid, order.txid)
+        && order.route === 'local' && order.transaction_status === 'pending'
+        && row && sameTxid(order.txid, row.txid) && row.wallet === context.wallet
+        && ['pending', 'executed', 'confirmed'].includes(row.status) && !this.store.requiresAllAttemptReview(row)
+        && this.dispatch.matches(row, order, { context });
+    });
+  }
+  ordinarySlotsExhausted(pending) {
+    if (!this.config.maxPerRun) return false;
+    // Reserve a slot for every positively accepted ordinary transaction until
+    // the local receipt has settled, including one accepted before a restart.
+    const reserved = pending.filter(row => this.outcomes.get(row.id) !== true
+      && sameTxid(this.store.getMeta(energyContextKey(row.id))?.ordinaryAcceptance?.txid, row.txid)).length;
+    return this.metrics.sent + this.metrics.simulated + reserved >= this.config.maxPerRun;
+  }
   async sendNext() {
     if (!this.running) return false;
     if (this.runLimitReached()) return false;
     let energyMode;
+    let onlyWaiting = false;
     if (this.mode === 'live' && this.energyPolicy?.linked()) {
       try {
         energyMode = await this.energyPolicy.refreshForSend();
-        if (this.store.unresolvedEnergyOrders().length) { this.resourceWait = '平台原订单仍在核对；暂停新发送，保留扫描和队列'; return false; }
-        if (this.config.assetType !== 'TRC10' && energyMode === 'seamless' && this.store.pending().length) { this.resourceWait = '等待原交易最终确认，再评估下一笔资源'; return false; }
+        const orders = this.store.unresolvedEnergyOrders(), pending = this.store.pending();
+        onlyWaiting = orders.length > 0;
+        if (onlyWaiting && (energyMode !== 'local' || !this.ordinaryPipelineReady(orders, pending))) {
+          this.resourceWait = '平台原订单仍在核对；暂停新发送，保留扫描和队列'; return false;
+        }
+        if (this.config.assetType !== 'TRC10' && energyMode === 'seamless' && pending.length) { this.resourceWait = '等待原交易最终确认，再评估下一笔资源'; return false; }
+        if (energyMode === 'local' && this.ordinarySlotsExhausted(pending)) {
+          this.resourceWait = '本次投放名额已预留，等待已广播交易确认'; return false;
+        }
         this.resourceWait = null;
       } catch (error) { if (!error.policyWait) throw error; this.resourceWait = error.message; return false; }
     }
@@ -515,8 +550,8 @@ class Engine {
       this.store.db.prepare("UPDATE deliveries SET status='skipped_restart',dedupe_cleared_at=?,detail='超过等待有效期' WHERE mode=? AND asset_type='TRC10' AND source_kind='scan' AND status='queued' AND created_at<? AND txid IS NULL").run(new Date().toISOString(), this.mode, cutoff);
     }
     const dispatch = this.mode === 'live' && this.config.assetType === 'TRC20';
-    const queued = this.store.next(this.mode, this.config, dispatch ? this.dispatch.selection(energyMode) : null);
-    const retry = this.mode === 'live' ? this.store.nextRetry(this.config, this.chain.wallet, Date.now(), [...this.confirmingIds]) : null;
+    const queued = this.store.next(this.mode, this.config, dispatch ? { ...this.dispatch.selection(energyMode), onlyWaiting } : null);
+    const retry = this.mode === 'live' && !onlyWaiting ? this.store.nextRetry(this.config, this.chain.wallet, Date.now(), [...this.confirmingIds]) : null;
     const row = queued?.source_kind === 'manual' && retry?.source_kind !== 'manual' ? queued : retry || queued;
     if (!row || !this.running) return false;
     const balanceWait = this.store.getMeta(balanceWaitKey(row.id));
@@ -675,7 +710,7 @@ class Engine {
       || proof.intent_id !== saved.intent_id || proof.admission_id !== saved.admission_id
       || typeof proof.txid !== 'string' || !/^[a-f\d]{64}$/i.test(proof.txid)
       || proof.txid.toLowerCase() !== saved.txid?.toLowerCase() || proof.txid.toLowerCase() !== row?.txid?.toLowerCase()
-      || !['prepared', 'pending', 'uncertain'].includes(row?.status) || !context
+      || !['prepared', 'pending', 'uncertain'].includes(row?.status) || !context || context.ordinaryAcceptance
       || context.intentId !== saved.intent_id || context.platformOrigin !== saved.platform_origin || context.deviceId !== saved.device_id
       || context.wallet !== row.wallet || context.assetType !== row.asset_type || context.token !== row.token
       || context.amount !== row.amount || context.rpc !== row.rpc || context.recipient !== row.address
@@ -705,10 +740,28 @@ class Engine {
   }
   acceptEnergyOrder(deliveryId, result) {
     const order = result?.order || result, saved = this.store.energyOrder(deliveryId);
+    const context = this.store.getMeta(energyContextKey(deliveryId));
+    const previousAcceptance = context?.ordinaryAcceptance;
     if (!order || !saved || typeof order.id !== 'string' || !order.id || order.intent_id !== saved.intent_id
-      || (saved.order_id && order.id !== saved.order_id) || (order.txid && order.txid.toLowerCase() !== saved.txid?.toLowerCase())
+      || (saved.order_id && order.id !== saved.order_id) || (order.txid && !sameTxid(order.txid, saved.txid))
       || (!order.txid && ['complete', 'forwarding', 'pending', 'review'].includes(order.status))) throw new Error('平台返回的订单与原交易不匹配');
+    if (previousAcceptance && (order.broadcast_started !== true || !sameTxid(order.txid, previousAcceptance.txid) || order.route !== 'local')) {
+      throw new Error('平台结果与已接受的原广播冲突，保留原交易继续核查');
+    }
     const manualRetry = this.store.getMeta('delivery-manual-retry:' + deliveryId)?.txid === saved.txid;
+    const row = this.store.get(deliveryId);
+    const acceptedOrdinary = !manualRetry && context?.ordinaryPermitUntil && order.broadcast_accepted === true
+      && order.broadcast_started === true && order.route === 'local' && order.id === saved.order_id
+      && sameTxid(order.txid, saved.txid) && sameTxid(order.txid, row?.txid) && row.wallet === context.wallet;
+    if (context?.ordinaryPermitUntil && order.broadcast_accepted === true && !acceptedOrdinary) {
+      throw new Error('平台接受状态与原普通补发交易不匹配');
+    }
+    if (previousAcceptance || acceptedOrdinary) {
+      if (!['pending', 'review', 'complete'].includes(order.status)
+        || (order.status === 'complete' && !['success', 'failed', 'expired_unconfirmed'].includes(order.tx_status))) {
+        throw new Error('平台返回的广播状态缺少可核对的原交易结果');
+      }
+    }
     if (!manualRetry && !order.txid && order.broadcast_started === false && ['cancelled', 'admitted'].includes(order.status)) {
       const scheduleProof = result?.schedule_wait_proof || order.schedule_wait_proof;
       if (scheduleProof?.order_id === order.id && this.dispatch.restore(deliveryId, scheduleProof)) return;
@@ -725,10 +778,21 @@ class Engine {
     const expiredUnconfirmed = resolved && order.status === 'complete' && order.tx_status === 'expired_unconfirmed'
       && order.service_status === 'not_delivered' && order.billing_status === 'released';
     if (expiredUnconfirmed && this.store.get(deliveryId).status === 'confirmed') throw new Error('平台过期结论与本机已确认到账记录冲突，请核对原交易');
-    this.store.updateEnergyOrder(deliveryId, { order_id: order.id == null ? saved.order_id : String(order.id), route: order.route ?? null,
-      service_status: order.service_status ?? null, transaction_status: order.tx_status ?? null, billing_status: order.billing_status ?? null,
-      customer_fee_sun: fee, resolved: resolved ? 1 : 0, detail: String(order.reason || '').slice(0, 500) });
-    if (order.broadcast_started === true && this.dispatch.get(deliveryId)) this.dispatch.clear(deliveryId);
+    const eligible = Boolean(acceptedOrdinary && order.status === 'pending' && order.tx_status === 'pending'
+      && order.service_status === 'not_needed' && order.billing_status === 'free');
+    this.store.transaction(() => {
+      this.store.updateEnergyOrder(deliveryId, { order_id: order.id, route: order.route ?? null,
+        service_status: order.service_status ?? null, transaction_status: order.tx_status ?? null, billing_status: order.billing_status ?? null,
+        customer_fee_sun: fee, resolved: resolved ? 1 : 0, detail: String(order.reason || '').slice(0, 500) });
+      if (previousAcceptance || acceptedOrdinary) this.store.setMeta(energyContextKey(deliveryId), { ...context,
+        ordinaryAcceptance: { orderId: saved.order_id, txid: saved.txid, eligible } });
+      if (eligible && row.status === 'uncertain' && this.store.attempt(row.txid)?.status === 'prepared' && !this.store.requiresAllAttemptReview(row)) {
+        const detail = '平台已确认广播被接受；等待链上最终确认，不会重发';
+        this.store.update(deliveryId, 'pending', { detail });
+        this.store.attemptStatus(row.txid, 'pending', detail);
+      }
+      if (order.broadcast_started === true && this.dispatch.get(deliveryId)) this.dispatch.clear(deliveryId);
+    });
     if (expiredUnconfirmed) {
       const row = this.store.get(deliveryId);
       this.store.exhaustRetry(row);
@@ -747,8 +811,10 @@ class Engine {
     if (!this.energyPolicy?.linked()) return;
     const config = this.getConfig();
     await this.dispatch.syncCancelled(config);
-    for (const saved of this.store.unresolvedEnergyOrders().slice(0, 5)) {
-      if (saved.delivery_id === this.activeDeliveryId || saved.platform_origin !== config.platformUrl || saved.device_id !== config.platformDeviceId) continue;
+    const orders = this.store.unresolvedEnergyOrders().filter(saved => saved.delivery_id !== this.activeDeliveryId
+      && saved.platform_origin === config.platformUrl && saved.device_id === config.platformDeviceId);
+    for (const saved of orders.slice(0, 5)) {
+      if (saved.delivery_id === this.activeDeliveryId) continue;
       try {
         const client = this.energyPolicy.client();
         const proof = { admissionId: saved.admission_id, txid: saved.txid };
@@ -756,14 +822,22 @@ class Engine {
         const order = result?.order || result, context = this.store.getMeta(energyContextKey(saved.delivery_id));
         if (context?.ordinaryPermitUntil && !order?.txid && order?.broadcast_started === false
           && !result?.schedule_wait_proof && !order?.schedule_wait_proof) {
+          if (context.ordinaryAcceptance || order.id !== saved.order_id || order.intent_id !== saved.intent_id)
+            throw new Error('平台返回的未发送状态与原交易不匹配');
           if (Date.parse(context.ordinaryPermitUntil) <= Date.now()) {
             const queue = await client.dispatchRetire(saved.intent_id, { admission_id: saved.admission_id, txid: saved.txid });
-            if (queue.intent_id === saved.intent_id && queue.order_id === saved.order_id && queue.wait_proof) this.dispatch.restore(saved.delivery_id, queue.wait_proof);
+            if (queue.intent_id === saved.intent_id && queue.order_id === saved.order_id && queue.wait_proof
+              && this.dispatch.restore(saved.delivery_id, queue.wait_proof)) continue;
           }
+          this.store.updateEnergyOrder(saved.delivery_id, {});
           continue;
         }
         this.acceptEnergyOrder(saved.delivery_id, result);
-      } catch (error) { this.store.updateEnergyOrder(saved.delivery_id, { detail: redact(error.message, config) + '；继续查询原订单' }); }
+      } catch (error) {
+        const key = energyContextKey(saved.delivery_id), context = this.store.getMeta(key);
+        if (context?.ordinaryAcceptance?.eligible) this.store.setMeta(key, { ...context, ordinaryAcceptance: { ...context.ordinaryAcceptance, eligible: false } });
+        this.store.updateEnergyOrder(saved.delivery_id, { detail: redact(error.message, config) + '；继续查询原订单' });
+      }
     }
   }
   async deliver(original) {

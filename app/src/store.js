@@ -140,6 +140,7 @@ class Store {
         config.sendAmount, config.rpcUrl, dispatch.now, dispatch.revision ?? null);
       if (dispatch.skipBalanceWait) gates.push(`NOT EXISTS (SELECT 1 FROM meta w
         WHERE w.key='delivery-energy-balance-wait:' || d.id AND json_extract(w.value,'$.active')=1)`);
+      if (dispatch.onlyWaiting) gates.push('s.key IS NOT NULL');
     }
     return this.db.prepare(`SELECT d.* FROM deliveries d LEFT JOIN manual_batches b ON b.id=d.manual_batch_id
       ${dispatch ? "LEFT JOIN meta s ON s.key='delivery-dispatch-wait:' || d.id AND json_extract(s.value,'$.active')=1" : ''}
