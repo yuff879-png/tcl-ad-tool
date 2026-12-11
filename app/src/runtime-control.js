@@ -10,6 +10,7 @@ const STATES = new Set(['stopped', 'starting', 'running', 'stopping', 'fault', '
 const ACTIONS = ['start_live', 'pause'];
 const COMMAND_LABELS = { start_live: '启动', pause: '暂停', upgrade: '升级' };
 const UPGRADE_TIMEOUT_MS = 15 * 60 * 1000;
+const UPGRADE_DOWNLOAD_SECONDS = 24 * 60 * 60;
 const PROGRESS_TIMEOUT_MS = 1500;
 const integerOrNull = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
@@ -25,7 +26,7 @@ class RuntimeControl {
     this.diagnostics = new DiagnosticUploader(collectDiagnostics, monotonic);
     this.salt = crypto.randomBytes(32); this.generation = 0; this.sequence = 0; this.bindingKey = null; this.pendingReport = null;
     this.runtimeEstablished = false; this.legacyUntil = 0; this.legacyMode = false; this.pendingReportUncertain = false;
-    this.serverUpgrade = false;
+    this.serverUpgrade = false; this.activeUpgrade = null;
     this.closed = false; this.timer = null; this.pass = null; this.execution = null;
     this.results = new Map(); this.error = ''; this.lastSync = null;
   }
@@ -119,7 +120,7 @@ class RuntimeControl {
       }
     }
   }
-  upgradeProgress(client, command, guard) {
+  upgradeProgress(client, command, guard, revoke) {
     let inFlight, lastPercent = -1, installing = false, unavailable = false;
     return {
       report: async (stage, percent) => {
@@ -144,7 +145,10 @@ class RuntimeControl {
             return true;
           });
           if ((await Promise.race([request, aborted])) === true && stage === 'downloading') lastPercent = percent;
-        } catch (error) { if ([401, 403, 404, 409, 410, 422].includes(error?.status)) unavailable = true; }
+        } catch (error) {
+          if ([401, 403, 404, 409, 410].includes(error?.status)) revoke?.();
+          if ([401, 403, 404, 409, 410, 422].includes(error?.status)) unavailable = true;
+        }
         finally { clearTimeout(timer); if (inFlight === controller) inFlight = null; }
       },
       close: () => inFlight?.abort(),
@@ -182,12 +186,23 @@ class RuntimeControl {
         this.rememberResult(binding, command, 'succeeded', '任务已暂停；已广播交易继续核查');
         this.engine.log('info', '已按平台确认暂停任务；后续需重新确认启动');
       } else if (command.action === 'upgrade') {
-        // The original deadline governs the claim. Installation can take
-        // longer and only the replacement process can confirm success.
-        const current = () => this.assertCurrent(binding, command, claimAt + UPGRADE_TIMEOUT_MS);
-        const progress = this.upgradeProgress(client, command, current);
-        try { await this.upgrade(command.target_version, current, progress.report); }
-        finally { progress.close(); }
+        const longDownload = claim.remote_upgrade_download_seconds === UPGRADE_DOWNLOAD_SECONDS;
+        let upgradeDeadline = claimAt + (longDownload ? UPGRADE_DOWNLOAD_SECONDS * 1000 : UPGRADE_TIMEOUT_MS);
+        const active = longDownload ? { id: command.id, afterSequence: this.sequence, lastContact: claimAt, revoked: false } : null;
+        this.activeUpgrade = active;
+        const current = () => {
+          this.assertCurrent(binding, command, upgradeDeadline);
+          if (active && (active.revoked || this.monotonic() >= active.lastContact + UPGRADE_TIMEOUT_MS)) {
+            throw new Error('平台升级许可已失效，可重新发起升级');
+          }
+        };
+        const progress = this.upgradeProgress(client, command, current, active ? () => { active.revoked = true; } : undefined);
+        try {
+          await this.upgrade(command.target_version, current, (stage, percent) => {
+            if (longDownload && stage === 'installing') upgradeDeadline = Math.min(upgradeDeadline, this.monotonic() + UPGRADE_TIMEOUT_MS);
+            return progress.report(stage, percent);
+          });
+        } finally { this.activeUpgrade = null; progress.close(); }
       } else {
         await this.startLive(guard);
         if (this.engine.state !== 'running' || this.engine.mode !== 'live' || this.engine.running !== true) throw new Error('启动后任务未处于正式投放状态，请查看 TCL 日志');
@@ -268,6 +283,11 @@ class RuntimeControl {
         }
         if (!this.unchanged(binding) || this.closed) return;
         if (this.pendingReport.supported_actions) this.legacyMode = false;
+        const active = this.activeUpgrade;
+        if (active && this.pendingReport.sequence > active.afterSequence) {
+          if (requestedAt >= active.lastContact + UPGRADE_TIMEOUT_MS || response?.active_upgrade_id !== active.id) active.revoked = true;
+          else active.lastContact = requestedAt;
+        }
         this.serverUpgrade = response?.remote_upgrade_supported === true;
         this.pendingReport = null; this.pendingReportUncertain = false; this.runtimeEstablished = true;
         this.lastSync = new Date().toISOString(); this.error = '';

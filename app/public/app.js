@@ -801,31 +801,48 @@ function renderUpdate(result) {
   if (updateInstalling) return;
   const transfer = result.download || { phase: 'idle' }, downloading = ['downloading', 'verifying'].includes(transfer.phase), ready = transfer.phase === 'ready';
   const verifying = transfer.phase === 'verifying', failed = transfer.phase === 'error';
+  const receiving = transfer.phase === 'downloading';
+  const retrySeconds = Math.ceil((Date.parse(transfer.retryAt) - Date.now()) / 1000);
+  const retrying = receiving && (transfer.retryAttempt > 0 || retrySeconds > 0);
+  const resuming = receiving && !retrying && transfer.resumedBytes > 0;
+  const stalled = receiving && transfer.stalledMs >= 15000;
+  const downloadLabel = retrying ? '等待网络重试' : resuming ? '正在续传' : '正在下载';
+  const sidebarDownloadLabel = retrying || resuming ? downloadLabel : `正在准备 v${transfer.version}`;
+  const actionLabel = verifying ? '正在校验…' : downloading ? `${downloadLabel}…` : failed ? '重试下载' : '下载新版本';
   const checking = updateChecking || result.checking;
-  text('#sidebar-update-status', ready ? `v${transfer.version} 已就绪` : downloading ? `正在准备 v${transfer.version}` : checking ? '正在检查…' : result.lastError ? '检查失败，可重试' : result.available ? `可更新至 v${result.latestVersion}` : result.checkedAt ? '当前已是最新版本' : '启动后自动检查');
+  text('#sidebar-update-status', ready ? `v${transfer.version} 已就绪` : downloading ? sidebarDownloadLabel : checking ? '正在检查…' : result.lastError ? '检查失败，可重试' : result.available ? `可更新至 v${result.latestVersion}` : result.checkedAt ? '当前已是最新版本' : '启动后自动检查');
   text('#update-status', updateChecking || result.checking ? '正在连接 GitHub 检查更新…' : result.available ? `发现新版本 ${result.latestVersion}（当前 ${result.currentVersion}）` : result.lastError || (result.checkedAt ? `当前 ${result.currentVersion} 已是最新版本` : `当前版本 ${result.currentVersion}，点击检查更新`));
   text('#update-notes', result.notes || '更新来源：GitHub 程序发布仓库。先下载并校验，再确认安装；待核查交易会保留。');
   for (const selector of ['#install-update', '#sidebar-install-update']) $(selector).hidden = !ready;
   for (const selector of ['#download-update', '#sidebar-download-update']) $(selector).hidden = !result.available || ready;
-  text('#download-update', verifying ? '正在校验…' : downloading ? '正在下载…' : failed ? '重新下载' : '下载新版本');
-  $('#sidebar-download-update .update-button-label').textContent = verifying ? '正在校验…' : downloading ? '正在下载…' : failed ? '重新下载' : '下载新版本';
+  text('#download-update', actionLabel);
+  text('#sidebar-download-update .update-button-label', actionLabel);
   updateStages(transfer.phase);
   for (const prefix of ['download', 'sidebar']) {
     const panel = prefix === 'download' ? '#download-progress' : '#sidebar-download-progress';
     $(panel).hidden = !downloading && !ready && !failed;
     $(panel).classList.toggle('failed', failed);
-    text(`#${prefix}-progress-label`, ready ? '下载及校验完成' : verifying ? '正在校验文件' : failed ? '准备未完成' : '正在下载');
+    text(`#${prefix}-progress-label`, ready ? '下载及校验完成' : verifying ? '正在校验文件' : failed ? '准备未完成' : downloadLabel);
     text(`#${prefix}-progress-percent`, verifying ? '校验中' : `${transfer.percent || 0}%`);
     const bar = $(`#${prefix}-progress-bar`);
     bar.setAttribute('aria-label', ready ? '下载及校验完成' : verifying ? '正在校验文件' : '更新包下载进度');
     if (verifying) bar.removeAttribute('value'); else bar.value = transfer.percent || 0;
   }
-  const size = `${((transfer.received || 0) / 1048576).toFixed(1)} / ${((transfer.total || 0) / 1048576).toFixed(1)} MB`;
-  const speed = transfer.bytesPerSecond > 0 ? ` · 平均 ${(transfer.bytesPerSecond / 1048576).toFixed(2)} MB/s` : '';
-  text('#download-progress-size', `${size}${transfer.phase === 'downloading' ? speed : ''} · 已用时 ${updateDuration(transfer.elapsedMs)}`);
-  text('#download-progress-note', ready ? '准备完成。确认安装后，独立进度窗口会显示备份、安装和打开新版的过程。'
-    : verifying ? '下载已完成，正在检查文件完整性；校验通过后才能安装。'
-      : failed ? '本次准备未完成，可重新下载。' : transfer.stalledMs >= 15000 ? `已 ${updateDuration(transfer.stalledMs)} 未收到新数据，正在等待网络响应…` : '正在接收更新文件，可继续使用其他页面。');
+  const megabytes = bytes => ((bytes || 0) / 1048576).toFixed(1);
+  const size = `${megabytes(transfer.received)} / ${megabytes(transfer.total)} MB`;
+  const speed = receiving && !retrying && !stalled && transfer.bytesPerSecond > 0
+    ? ` · 平均 ${(transfer.bytesPerSecond / 1048576).toFixed(2)} MB/s` : '';
+  const retryDelay = retrySeconds > 0 ? `约 ${retrySeconds} 秒后自动重试。` : '正在重新连接…';
+  const retained = transfer.received > 0 ? `已保留 ${megabytes(transfer.received)} MB。` : '';
+  text('#download-progress-size', `${size}${speed} · 已用时 ${updateDuration(transfer.elapsedMs)}`);
+  let note = '正在接收更新文件，可继续使用其他页面。';
+  if (ready) note = '准备完成。确认安装后，独立进度窗口会显示备份、安装和打开新版的过程。';
+  else if (verifying) note = '下载已完成，正在检查文件完整性；校验通过后才能安装。';
+  else if (failed) note = '本次准备未完成，可点击「重试下载」。';
+  else if (retrying) note = `网络连接暂时中断。${retained}${retryDelay}`;
+  else if (stalled) note = `已 ${updateDuration(transfer.stalledMs)} 未收到新数据，正在等待网络响应…`;
+  else if (resuming) note = `已从 ${megabytes(transfer.resumedBytes)} MB 继续下载，可继续使用其他页面。`;
+  text('#download-progress-note', note);
   $('#update-download-error').hidden = transfer.phase !== 'error'; text('#update-download-error', transfer.error || '');
   if (transfer.phase === 'error') { text('#sidebar-update-status', '下载失败，点击重试'); $('#sidebar-update-status').title = transfer.error || ''; }
   else $('#sidebar-update-status').removeAttribute('title');

@@ -362,6 +362,59 @@ test('superseded, expired, and rebound upgrade commands cannot send new progress
   }
 });
 
+test('long remote upgrades keep their permission past 15 minutes only with active heartbeats', async t => {
+  for (const scenario of ['active', 'revoked', 'offline', 'legacy']) {
+    const f = fixture(t); enableUpgrade(f); await f.tick();
+    const offered = f.offer({ action: 'upgrade', target_version: targetVersion });
+    const claim = f.client.claimCommand;
+    f.client.claimCommand = async (...args) => ({
+      ...await claim(...args), ...(scenario === 'legacy' ? {} : { remote_upgrade_download_seconds: 86400 })
+    });
+    const runtime = f.client.runtime;
+    f.client.runtime = async input => ({
+      ...await runtime(input), ...(f.state.command === null ? { active_upgrade_id: scenario === 'revoked' ? null : offered.id } : {})
+    });
+    let handedOff = false;
+    f.control.upgrade = async (version, guard, progress) => {
+      f.state.command = null;
+      if (scenario !== 'offline') {
+        f.state.clock = 10 * 60 * 1000; await f.control.sync();
+      }
+      f.state.clock = 16 * 60 * 1000;
+      guard();
+      await progress('installing');
+      guard(); handedOff = true;
+    };
+    await f.tick();
+    assert.equal(handedOff, scenario === 'active', scenario);
+    if (!handedOff) assert.match(f.calls.results[0].detail, /过期|失效/, scenario);
+  }
+});
+
+test('the long claim has a hard cap, and installation shortens its deadline once', async t => {
+  for (const [downloadMinutes, expiresAt] of [[130, 145], [1430, 1440]]) {
+    const f = fixture(t); enableUpgrade(f); await f.tick();
+    const offered = f.offer({ action: 'upgrade', target_version: targetVersion });
+    const claim = f.client.claimCommand;
+    f.client.claimCommand = async (...args) => ({ ...await claim(...args), remote_upgrade_download_seconds: 86400 });
+    const runtime = f.client.runtime;
+    f.client.runtime = async input => ({ ...await runtime(input), active_upgrade_id: offered.id });
+    f.control.upgrade = async (version, guard, progress) => {
+      f.state.command = null;
+      const minute = 60000;
+      for (let elapsed = 10; elapsed <= downloadMinutes; elapsed += 10) {
+        f.state.clock = elapsed * minute; await f.control.sync(); guard();
+      }
+      await progress('installing');
+      f.state.clock = (downloadMinutes + 5) * minute; await f.control.sync(); guard();
+      await progress('installing');
+      f.state.clock = expiresAt * minute; guard();
+    };
+    await f.tick();
+    assert.match(f.calls.results[0].detail, /过期/);
+  }
+});
+
 test('server upgrade fails safely on a channel mismatch or a rejected package', async t => {
   for (const mismatch of [true, false]) {
     let prepared = 0;

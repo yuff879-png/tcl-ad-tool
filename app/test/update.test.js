@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const { setTimeout: wait } = require('node:timers/promises');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { Updater, verifyManifest, compareVersions, download, sha256 } = require('../src/updater');
 const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
@@ -46,9 +47,8 @@ test('latest version check only exposes a newer signed release and leaves instal
   updater.version = '1.0.4'; assert.equal(updater.snapshot().available, false);
   await assert.rejects(updater.prepare('1.0.4'), /先检查/);
 });
-test('corrupt archive or a mismatched version cannot prepare installation', async () => {
-  const updater = new Updater({ channel, version: '1.0.3', fetcher: async () => new Response('tampered') });
-  updater.release = release;
+test('corrupt archive or a mismatched version cannot prepare installation', async t => {
+  const { updater } = downloadFixture(t, async () => new Response(Buffer.alloc(bytes.length, 1)));
   await assert.rejects(updater.prepare('1.0.9'), /先检查/);
   await assert.rejects(updater.prepare('1.0.4'), /校验/);
 });
@@ -91,20 +91,36 @@ function downloadFixture(t, fetcher, options = {}) {
   for (const file of ['update-channel.json', 'package.json', 'src/updater.js', 'src/instance.js', 'src/update-worker.js', 'src/update-progress.js', 'src/startup.js', 'scripts/unpack-update.ps1', 'scripts/update-progress.ps1', 'runtime/node.exe']) {
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); fs.writeFileSync(path.join(root, file), 'isolated test file');
   }
-  const updater = new Updater({ root, channel, version: '1.0.3', fetcher, ...options }); updater.release = release; updater.envelope = sign(release);
+  const newUpdater = (transport = fetcher) => {
+    const updater = new Updater({ root, channel, version: '1.0.3', ...options, fetcher: transport,
+      archiveLimits: { backoffMs: 1, ...options.archiveLimits } });
+    updater.release = release; updater.envelope = sign(release);
+    return updater;
+  };
+  const updater = newUpdater();
   const directories = new Set();
   t.after(async () => {
     await updater.stopDownload(); if (updater.prepared) directories.add(updater.prepared.directory);
     for (const directory of [root, ...directories]) fs.rmSync(directory, { recursive: true, force: true });
   });
-  return { updater, directories };
+  const cache = path.join(root, 'data', 'update-download', `${release.version}-${release.sha256}.part`);
+  return { updater, directories, newUpdater, cache };
 }
+async function until(predicate) {
+  for (let i = 0; i < 300; i++) {
+    if (predicate()) return;
+    await wait(5);
+  }
+  assert.fail('download did not reach the expected state');
+}
+const rangeResponse = (start, end = bytes.length - 1) => new Response(bytes.subarray(start, end + 1), { status: 206,
+  headers: { 'content-range': `bytes ${start}-${end}/${bytes.length}`, 'content-length': String(end - start + 1) } });
 test('download reports actual received bytes and remains below 100 percent until verification finishes', async t => {
   let controller, calls = 0;
   const { updater, directories } = downloadFixture(t, async () => { calls++; return new Response(new ReadableStream({ start(c) { controller = c; } })); });
   const state = updater.startDownload(release.version); assert.equal(state.download.phase, 'downloading');
-  const joined = updater.prepare(release.version); assert.equal(calls, 1);
-  controller.enqueue(bytes.subarray(0, 5)); await new Promise(resolve => setImmediate(resolve));
+  const joined = updater.prepare(release.version); await until(() => controller); assert.equal(calls, 1);
+  controller.enqueue(bytes.subarray(0, 5)); await until(() => updater.snapshot().download.received > 0);
   assert.equal(updater.snapshot().download.received, 5); assert.equal(updater.snapshot().download.percent, Math.floor(5 * 100 / bytes.length));
   assert.equal(updater.prepared, null);
   controller.enqueue(bytes.subarray(5)); controller.close();
@@ -120,12 +136,13 @@ test('download reports actual received bytes and remains below 100 percent until
 });
 test('failed or truncated downloads cannot become installable and can be retried', async t => {
   let fail = true, calls = 0;
-  const { updater, directories } = downloadFixture(t, async () => { calls++; return new Response(fail ? bytes.subarray(0, 2) : bytes); });
+  const { updater, directories } = downloadFixture(t, async () => { calls++; return new Response(fail ? bytes.subarray(0, 2) : bytes); },
+    { archiveLimits: { attempts: 2 } });
   await assert.rejects(updater.prepare(release.version), /校验/);
   assert.equal(updater.snapshot().download.phase, 'error'); assert.equal(updater.prepared, null);
   await assert.rejects(updater.readyDirectory(release.version), /先下载/);
   fail = false; directories.add(await updater.prepare(release.version));
-  assert.equal(updater.snapshot().download.phase, 'ready'); assert.equal(calls, 2);
+  assert.equal(updater.snapshot().download.phase, 'ready'); assert.equal(calls, 4);
 });
 test('install rechecks stored package and refuses missing, modified or different-version files', async t => {
   const { updater, directories } = downloadFixture(t, async () => new Response(bytes));
@@ -140,7 +157,7 @@ test('checking during a download preserves its selected version and never starts
   const gate = new Promise(resolve => { finish = resolve; });
   const { updater, directories } = downloadFixture(t, async () => { calls++; await gate; return new Response(bytes); });
   const preparing = updater.prepare(release.version);
-  try { assert.equal((await updater.check()).download.version, release.version); assert.equal(calls, 1); }
+  try { await until(() => calls === 1); assert.equal((await updater.check()).download.version, release.version); assert.equal(calls, 1); }
   finally { finish(); }
   directories.add(await preparing);
 });
@@ -169,7 +186,8 @@ test('download timing reports received bytes and an idle connection without inve
   const preparing = updater.prepare(release.version);
   const initial = updater.snapshot().download;
   assert.ok(initial.startedAt); assert.equal(initial.received, 0);
-  t.mock.timers.tick(2000); controller.enqueue(bytes.subarray(0, 5)); await new Promise(resolve => setImmediate(resolve));
+  await until(() => controller);
+  t.mock.timers.tick(2000); controller.enqueue(bytes.subarray(0, 5)); await until(() => updater.snapshot().download.received > 0);
   const moving = updater.snapshot().download;
   assert.equal(moving.received, 5); assert.ok(moving.bytesPerSecond > 0); assert.ok(moving.lastProgressAt);
   t.mock.timers.tick(5000);
@@ -178,6 +196,164 @@ test('download timing reports received bytes and an idle connection without inve
   assert.ok(waiting.elapsedMs >= 7000); assert.ok(waiting.stalledMs >= 5000);
   controller.enqueue(bytes.subarray(5)); controller.close(); directories.add(await preparing);
   assert.equal(updater.snapshot().download.phase, 'ready');
+});
+
+test('interrupted responses resume by exact byte range through the GitHub redirect', async t => {
+  const requests = [];
+  let releaseRange;
+  const { updater, directories, cache } = downloadFixture(t, async (url, options) => {
+    requests.push({ url, range: options.headers.Range });
+    assert.equal(options.headers.Authorization, undefined);
+    assert.equal(options.headers['Accept-Encoding'], 'identity');
+    if (requests.length === 1) return new Response(bytes.subarray(0, 4));
+    if (requests.length === 2) return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/archive' } });
+    if (requests.length === 3) {
+      await new Promise(resolve => { releaseRange = resolve; });
+      return rangeResponse(4, 9);
+    }
+    return rangeResponse(10);
+  });
+  const pending = updater.prepare(release.version);
+  try {
+    await until(() => releaseRange);
+    assert.equal(updater.snapshot().download.retryAttempt, 1);
+    assert.equal(updater.snapshot().download.retryAt, null);
+  } finally { releaseRange?.(); }
+  const directory = await pending; directories.add(directory);
+  assert.deepEqual(requests.map(item => item.range), [undefined, 'bytes=4-', 'bytes=4-', 'bytes=10-']);
+  assert.deepEqual(fs.readFileSync(cache), bytes);
+  assert.deepEqual(fs.readFileSync(path.join(directory, 'package.zip')), bytes);
+  assert.equal(await updater.readyDirectory(release.version), directory);
+  assert.equal(updater.snapshot().download.resumedBytes, 10);
+});
+
+test('download resumes persisted bytes after cancel and a new Updater instance', async t => {
+  let stream, releaseResponse;
+  const { updater, newUpdater, directories, cache } = downloadFixture(t, async () => new Response(new ReadableStream({ start(c) { stream = c; } })));
+  updater.startDownload(release.version);
+  await until(() => stream);
+  stream.enqueue(bytes.subarray(0, 6));
+  await until(() => updater.snapshot().download.received === 6);
+  await updater.stopDownload();
+  assert.deepEqual(fs.readFileSync(cache), bytes.subarray(0, 6));
+  assert.equal(updater.snapshot().download.received, 6);
+  const resumed = newUpdater(async (_url, { headers }) => {
+    assert.equal(headers.Range, 'bytes=6-');
+    await new Promise(resolve => { releaseResponse = resolve; });
+    return rangeResponse(6);
+  });
+  const pending = resumed.prepare(release.version);
+  try {
+    await until(() => releaseResponse);
+    assert.equal(resumed.snapshot().download.resumedBytes, 6);
+    assert.equal(resumed.snapshot().download.bytesPerSecond, 0);
+  } finally { releaseResponse?.(); }
+  directories.add(await pending);
+  assert.equal(resumed.snapshot().download.phase, 'ready');
+  const completed = newUpdater(async () => assert.fail('a verified complete cache must be usable without networking'));
+  directories.add(await completed.prepare(release.version));
+});
+
+test('range-ignored full responses replace cached bytes without appending', async t => {
+  const { updater, directories, cache } = downloadFixture(t, async (_url, { headers }) => {
+    assert.equal(headers.Range, 'bytes=6-');
+    return new Response(bytes, { headers: { 'content-length': String(bytes.length) } });
+  });
+  fs.mkdirSync(path.dirname(cache), { recursive: true });
+  fs.writeFileSync(cache, Buffer.alloc(6, 1));
+  directories.add(await updater.prepare(release.version));
+  assert.equal(updater.snapshot().download.resumedBytes, 0);
+  assert.deepEqual(fs.readFileSync(cache), bytes);
+});
+
+test('invalid continuation and partial cache corruption force one clean restart', async t => {
+  for (const response of [() => rangeResponse(4), () => new Response(null, { status: 416 }), () => rangeResponse(6)]) {
+    const ranges = [];
+    const { updater, directories, cache } = downloadFixture(t, async (_url, { headers }) => {
+      ranges.push(headers.Range);
+      return ranges.length === 1 ? response() : new Response(bytes);
+    });
+    fs.mkdirSync(path.dirname(cache), { recursive: true });
+    fs.writeFileSync(cache, Buffer.alloc(6, 1));
+    directories.add(await updater.prepare(release.version));
+    assert.deepEqual(ranges, ['bytes=6-', undefined]);
+    assert.deepEqual(fs.readFileSync(cache), bytes);
+  }
+});
+
+test('fresh bytes renew the inactivity deadline while a stalled read resumes instead of discarding progress', async t => {
+  let requests = 0;
+  const { updater, directories } = downloadFixture(t, async (_url, { headers }) => {
+    if (++requests === 2) { assert.equal(headers.Range, 'bytes=6-'); return rangeResponse(6); }
+    let chunk = 0;
+    return new Response(new ReadableStream({ async pull(controller) {
+      if (chunk === 3) await new Promise(() => {});
+      await wait(140);
+      controller.enqueue(bytes.subarray(chunk * 2, ++chunk * 2));
+    } }));
+  }, { archiveLimits: { idleMs: 400 } });
+  directories.add(await updater.prepare(release.version));
+  assert.equal(requests, 2);
+});
+
+test('response header timeout has a finite retry budget and leaves a resumable download', async t => {
+  let attempts = 0;
+  const { updater, directories, cache } = downloadFixture(t, async (_url, { signal }) => {
+    attempts++;
+    await new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  }, { archiveLimits: { idleMs: 30, attempts: 3 } });
+  await assert.rejects(updater.prepare(release.version), /停滞/);
+  assert.equal(attempts, 3);
+  assert.equal(fs.statSync(cache).size, 0);
+  assert.equal(updater.snapshot().download.retryAt, null);
+  updater.fetcher = async () => new Response(bytes);
+  directories.add(await updater.prepare(release.version));
+});
+
+test('linked and oversized current caches are replaced without modifying the linked data', async t => {
+  for (const link of [true, false]) {
+    const { updater, directories, cache } = downloadFixture(t, async (_url, { headers }) => {
+      assert.equal(headers.Range, undefined);
+      return new Response(bytes);
+    });
+    const original = path.join(updater.root, 'unrelated.bin');
+    const content = Buffer.alloc(bytes.length + 3, 2);
+    fs.writeFileSync(original, content);
+    fs.mkdirSync(path.dirname(cache), { recursive: true });
+    if (link) fs.linkSync(original, cache);
+    else fs.writeFileSync(cache, content);
+    directories.add(await updater.prepare(release.version));
+    assert.deepEqual(fs.readFileSync(original), content);
+    assert.deepEqual(fs.readFileSync(cache), bytes);
+  }
+});
+
+test('verified cache survives a failed staging copy and installs after a local retry without network', async t => {
+  const { updater, directories, cache } = downloadFixture(t, async () => new Response(bytes));
+  const helper = path.join(updater.root, 'src', 'update-progress.js');
+  fs.unlinkSync(helper);
+  await assert.rejects(updater.prepare(release.version), /ENOENT/);
+  assert.deepEqual(fs.readFileSync(cache), bytes);
+  fs.writeFileSync(helper, 'isolated test restored');
+  updater.fetcher = async () => assert.fail('verified cache should not redownload');
+  directories.add(await updater.prepare(release.version));
+  assert.equal(updater.snapshot().download.phase, 'ready');
+});
+
+test('an updated signed hash invalidates prepared bytes for the same version', async t => {
+  let servingManifest = false;
+  const replacement = Buffer.from('replacement archive');
+  const newer = { ...release, size: replacement.length, sha256: sha256(replacement) };
+  const { updater, directories, cache } = downloadFixture(t, async (_url, { headers }) => {
+    assert.equal(headers.Range, undefined);
+    return new Response(servingManifest ? JSON.stringify(sign(newer)) : updater.release.sha256 === newer.sha256 ? replacement : bytes);
+  });
+  directories.add(await updater.prepare(release.version)); servingManifest = true;
+  await updater.check(); servingManifest = false;
+  await assert.rejects(updater.readyDirectory(release.version), /先下载/);
+  const directory = await updater.prepare(release.version); directories.add(directory);
+  assert.deepEqual(fs.readFileSync(path.join(directory, 'package.zip')), replacement);
+  assert.equal(fs.existsSync(cache), false);
 });
 
 test('failed progress-window startup preserves the old server and never launches the install worker', async t => {

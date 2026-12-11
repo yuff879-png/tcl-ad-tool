@@ -127,7 +127,15 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
       assertReady();
       if (!update.available || update.latestVersion !== version) throw new Error('签名更新通道当前未提供所选版本');
       void reportProgress('downloading', 0);
+      let interrupted;
       const snapshots = setInterval(() => {
+        try { assertReady(); }
+        catch (error) {
+          interrupted = error;
+          clearInterval(snapshots);
+          void Promise.resolve(updater.stopDownload?.()).catch(() => {});
+          return;
+        }
         try {
           const percent = updater.snapshot?.()?.download?.percent;
           if (Number.isSafeInteger(percent)) void reportProgress('downloading', Math.min(percent, 99));
@@ -135,6 +143,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
       }, 2000);
       snapshots.unref?.();
       try { await updater.prepare(version); }
+      catch (error) { throw interrupted || error; }
       finally { clearInterval(snapshots); }
       await installUpdate(version, assertReady, () => reportProgress('installing'));
     } finally {
