@@ -361,6 +361,10 @@ class Store {
     if (this.db.prepare('SELECT MAX(id) AS id FROM logs').get().id % 200 === 0) this.db.exec('DELETE FROM logs WHERE id < (SELECT MAX(id)-10000 FROM logs)');
   }
   logs(after = 0) { return this.db.prepare('SELECT * FROM (SELECT * FROM logs WHERE id>? ORDER BY id DESC LIMIT 150) ORDER BY id').all(after); }
+  diagnosticLogs() {
+    return this.db.prepare(`SELECT time,level,substr(message,1,3000) AS message FROM
+      (SELECT id,time,level,message FROM logs ORDER BY id DESC LIMIT 150) ORDER BY id`).all();
+  }
   close() { this.db.close(); }
 }
 module.exports = { Store };

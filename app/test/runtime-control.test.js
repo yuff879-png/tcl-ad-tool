@@ -289,6 +289,79 @@ test('server upgrade checks the exact signed channel target, prepares it and use
   assert.equal(f.chains.reduce((n, item) => n + item.signed + item.broadcasts, 0), 0);
 });
 
+test('server remote upgrade reports download snapshots and installing only once the package is verified', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let enter, release, percent = 0, verified = false;
+  const entered = new Promise(resolve => { enter = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const updates = [];
+  const f = await appFixture(t, { remoteUpgrade: true, makeUpdater: root => ({ root,
+    check: async () => ({ available: true, latestVersion: targetVersion }),
+    snapshot: () => ({ download: { percent } }),
+    prepare: async () => { enter(); await gate; },
+    readyDirectory: async () => { verified = true; return 'verified-fixture'; },
+    launch: async () => { assert.equal(updates.at(-1).stage, 'installing'); }
+  }) });
+  f.client.commandProgress = async (id, body) => {
+    assert.ok(id);
+    if (body.stage === 'installing') assert.equal(verified, true);
+    updates.push(body);
+  };
+  await f.offer({ action: 'upgrade', target_version: targetVersion }); await entered;
+  const execution = f.app.runtimeControl.execution;
+  const instanceId = f.app.runtimeControl.instanceId;
+  try {
+    await f.app.runtimeControl.sync();
+    percent = 38; t.mock.timers.tick(2000); await new Promise(resolve => setImmediate(resolve));
+    percent = 10; t.mock.timers.tick(2000); await new Promise(resolve => setImmediate(resolve));
+    percent = 100; t.mock.timers.tick(2000); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.app.engine.running, false);
+  } finally { release(); await execution; }
+  assert.deepEqual(updates, [0, 38, 99].map(percent => ({ instance_id: instanceId, stage: 'downloading', percent }))
+    .concat({ instance_id: instanceId, stage: 'installing' }));
+  assert.equal(f.results.length, 0);
+});
+
+test('a missing remote progress endpoint leaves the existing installer operational', async t => {
+  let launched = 0, calls = 0;
+  const f = await appFixture(t, { remoteUpgrade: true, makeUpdater: root => ({ root,
+    check: async () => ({ available: true, latestVersion: targetVersion }),
+    prepare: () => new Promise(resolve => setImmediate(resolve)), readyDirectory: async () => 'verified-fixture', launch: async () => launched++
+  }) });
+  f.client.commandProgress = async () => { calls++; throw Object.assign(new Error('route not found'), { status: 404 }); };
+  await f.offer({ action: 'upgrade', target_version: targetVersion }); await f.app.runtimeControl.execution;
+  assert.equal(calls, 1); assert.equal(launched, 1); assert.equal(f.results.length, 0);
+});
+
+test('a stuck installation progress request is aborted and cannot prevent upgrade handoff', async t => {
+  const f = fixture(t); enableUpgrade(f); await f.tick();
+  let signal, handedOff = false;
+  const pending = f.offer({ action: 'upgrade', target_version: targetVersion });
+  f.client.commandProgress = (id, body, cancel) => {
+    assert.equal(id, pending.id); assert.deepEqual(body, { instance_id: pending.instance_id, stage: 'installing' });
+    signal = cancel; return new Promise(() => {});
+  };
+  f.control.upgrade = async (version, guard, progress) => { await progress('installing'); guard(); handedOff = true; };
+  await f.tick();
+  assert.equal(signal.aborted, true); assert.equal(handedOff, true);
+  assert.equal(f.calls.results.length, 0);
+});
+
+test('superseded, expired, and rebound upgrade commands cannot send new progress', async t => {
+  for (const invalidate of [f => f.control.invalidate(), f => { f.state.clock = 15 * 60 * 1000; }, f => { f.c.platformToken = 'other-binding'; }]) {
+    const f = fixture(t); enableUpgrade(f); await f.tick();
+    f.offer({ action: 'upgrade', target_version: targetVersion });
+    let attempted = false;
+    f.client.commandProgress = async () => { attempted = true; };
+    f.control.upgrade = async (version, guard, progress) => {
+      invalidate(f);
+      await progress('downloading', 20); await progress('installing'); guard();
+    };
+    await f.tick();
+    assert.equal(attempted, false);
+    if (f.calls.results.length) assert.equal(f.calls.results.at(-1).status, 'failed');
+  }
+});
+
 test('server upgrade fails safely on a channel mismatch or a rejected package', async t => {
   for (const mismatch of [true, false]) {
     let prepared = 0;
@@ -297,10 +370,13 @@ test('server upgrade fails safely on a channel mismatch or a rejected package', 
       prepare: async () => { prepared++; throw new Error('更新签名校验失败'); },
       launch: async () => assert.fail('unverified package launched')
     }) });
+    const updates = [];
+    f.client.commandProgress = async (id, result) => { updates.push(result.stage); };
     await f.offer({ action: 'upgrade', target_version: targetVersion }); await f.app.runtimeControl.execution;
     assert.equal(prepared, mismatch ? 0 : 1);
     assert.equal(f.results.at(-1).status, 'failed');
     assert.match(f.results.at(-1).detail, mismatch ? /未提供所选版本/ : /签名校验失败/);
+    assert.deepEqual(updates, mismatch ? [] : ['downloading']);
   }
 });
 
@@ -313,11 +389,14 @@ test('local start cannot race an in-progress remote update and invalidates the s
     readyDirectory: async () => 'verified-fixture',
     launch: async () => assert.fail('stale upgrade launched')
   }) });
+  const stages = [];
+  f.client.commandProgress = async (id, result) => { stages.push(result.stage); };
   await f.offer({ action: 'upgrade', target_version: targetVersion }); await entered;
   try { assert.equal((await f.request('/api/start', { mode: 'simulate' })).status, 400); }
   finally { release(); await f.app.runtimeControl.execution; }
   assert.equal(f.app.engine.running, false);
   assert.match(f.results.at(-1).detail, /本机操作已变化/);
+  assert.deepEqual(stages, ['downloading']);
 });
 
 test('local pause during remote preflight prevents subsequent running and sending', async t => {

@@ -3,12 +3,14 @@ const crypto = require('node:crypto');
 const { RentalClient, platformOrigin } = require('./rental-client');
 const { effectiveConfig, walletAddress, redact, validate } = require('./config');
 const { compareVersions } = require('./updater');
+const { DiagnosticUploader } = require('./diagnostics');
 const VERSION = require('../package.json').version;
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const STATES = new Set(['stopped', 'starting', 'running', 'stopping', 'fault', 'energy_wait']);
 const ACTIONS = ['start_live', 'pause'];
 const COMMAND_LABELS = { start_live: '启动', pause: '暂停', upgrade: '升级' };
 const UPGRADE_TIMEOUT_MS = 15 * 60 * 1000;
+const PROGRESS_TIMEOUT_MS = 1500;
 const integerOrNull = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
 // Runtime reports never contain keys, signed transactions or watched addresses.
@@ -16,10 +18,11 @@ const integerOrNull = value => Number.isSafeInteger(value) && value >= 0 ? value
 // and configuration; a reconnect or restart cannot turn it into a schedule.
 class RuntimeControl {
   constructor(store, getConfig, engine, { factory = (origin, token) => new RentalClient(origin, token),
-    startLive, pause, upgrade, idleReason = () => '', pauseReason = idleReason, instanceId = crypto.randomUUID(), monotonic = () => performance.now() } = {}) {
+    startLive, pause, upgrade, collectDiagnostics, idleReason = () => '', pauseReason = idleReason, instanceId = crypto.randomUUID(), monotonic = () => performance.now() } = {}) {
     this.store = store; this.getConfig = getConfig; this.engine = engine; this.factory = factory;
     this.startLive = startLive; this.pause = pause; this.upgrade = upgrade; this.idleReason = idleReason; this.pauseReason = pauseReason;
     this.instanceId = instanceId; this.monotonic = monotonic;
+    this.diagnostics = new DiagnosticUploader(collectDiagnostics, monotonic);
     this.salt = crypto.randomBytes(32); this.generation = 0; this.sequence = 0; this.bindingKey = null; this.pendingReport = null;
     this.runtimeEstablished = false; this.legacyUntil = 0; this.legacyMode = false; this.pendingReportUncertain = false;
     this.serverUpgrade = false;
@@ -116,6 +119,37 @@ class RuntimeControl {
       }
     }
   }
+  upgradeProgress(client, command, guard) {
+    let inFlight, lastPercent = -1, installing = false, unavailable = false;
+    return {
+      report: async (stage, percent) => {
+        if (unavailable || installing || typeof client.commandProgress !== 'function') return;
+        try { guard(); } catch { return; }
+        if (stage === 'downloading') {
+          if (inFlight || !Number.isSafeInteger(percent) || percent < 0 || percent > 99 || percent <= lastPercent) return;
+        } else if (stage === 'installing') {
+          installing = true;
+          inFlight?.abort();
+        } else return;
+        const controller = new AbortController();
+        inFlight = controller;
+        const timer = setTimeout(() => controller.abort(), PROGRESS_TIMEOUT_MS);
+        const aborted = new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }));
+        const body = { instance_id: command.instance_id, stage, ...(stage === 'downloading' ? { percent } : {}) };
+        try {
+          const request = Promise.resolve().then(async () => {
+            if (controller.signal.aborted) return false;
+            guard();
+            await client.commandProgress(command.id, body, controller.signal);
+            return true;
+          });
+          if ((await Promise.race([request, aborted])) === true && stage === 'downloading') lastPercent = percent;
+        } catch (error) { if ([401, 403, 404, 409, 410, 422].includes(error?.status)) unavailable = true; }
+        finally { clearTimeout(timer); if (inFlight === controller) inFlight = null; }
+      },
+      close: () => inFlight?.abort(),
+    };
+  }
   async execute(binding, command, serverTime, requestedAt) {
     const key = this.commandKey(binding, command), previous = this.store.getMeta(key);
     if (previous) {
@@ -150,7 +184,10 @@ class RuntimeControl {
       } else if (command.action === 'upgrade') {
         // The original deadline governs the claim. Installation can take
         // longer and only the replacement process can confirm success.
-        await this.upgrade(command.target_version, () => this.assertCurrent(binding, command, claimAt + UPGRADE_TIMEOUT_MS));
+        const current = () => this.assertCurrent(binding, command, claimAt + UPGRADE_TIMEOUT_MS);
+        const progress = this.upgradeProgress(client, command, current);
+        try { await this.upgrade(command.target_version, current, progress.report); }
+        finally { progress.close(); }
       } else {
         await this.startLive(guard);
         if (this.engine.state !== 'running' || this.engine.mode !== 'live' || this.engine.running !== true) throw new Error('启动后任务未处于正式投放状态，请查看 TCL 日志');
@@ -170,10 +207,10 @@ class RuntimeControl {
     this.pass = (async () => {
       try {
         const binding = this.binding();
-        if (!binding) return;
+        if (!binding) { this.diagnostics.cancel(); return; }
         const key = JSON.stringify([binding.origin, binding.device, binding.wallet, binding.token]);
         if (key !== this.bindingKey) {
-          if (this.bindingKey !== null) { this.instanceId = crypto.randomUUID(); this.invalidate(); }
+          if (this.bindingKey !== null) { this.diagnostics.reset(); this.instanceId = crypto.randomUUID(); this.invalidate(); }
           this.bindingKey = key; this.sequence = 0; this.pendingReport = null;
           this.runtimeEstablished = false; this.legacyUntil = 0; this.legacyMode = false; this.pendingReportUncertain = false;
           this.serverUpgrade = false;
@@ -234,6 +271,9 @@ class RuntimeControl {
         this.serverUpgrade = response?.remote_upgrade_supported === true;
         this.pendingReport = null; this.pendingReportUncertain = false; this.runtimeEstablished = true;
         this.lastSync = new Date().toISOString(); this.error = '';
+        const instanceId = this.instanceId;
+        this.diagnostics.receive(response?.diagnostic_request, response?.server_time, requestedAt, instanceId, client,
+          () => !this.closed && this.instanceId === instanceId && this.unchanged(binding));
         await this.flushResults();
         if (response?.command && !this.execution) {
           this.execution = this.execute(binding, response.command, response.server_time, requestedAt)
@@ -249,6 +289,6 @@ class RuntimeControl {
     const tick = async () => { await this.sync(); if (!this.closed) { this.timer = setTimeout(tick, 5000); this.timer.unref(); } };
     this.timer = setTimeout(tick, 0); this.timer.unref();
   }
-  async close() { this.closed = true; this.invalidate(); clearTimeout(this.timer); await this.pass; await this.execution; }
+  async close() { this.closed = true; this.diagnostics.reset(); this.invalidate(); clearTimeout(this.timer); await this.pass; await this.execution; }
 }
 module.exports = { RuntimeControl };

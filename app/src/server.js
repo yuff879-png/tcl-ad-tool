@@ -22,6 +22,7 @@ const { Engine } = require('./engine');
 const { EnergyPolicy } = require('./energy-policy');
 const { DeliveryReporter } = require('./delivery-reporter');
 const { RuntimeControl } = require('./runtime-control');
+const { collectDiagnostics } = require('./diagnostics');
 const { RentalClient, platformOrigin } = require('./rental-client');
 const { WalletPool } = require('./pool');
 const { acquireInstance } = require('./instance');
@@ -111,7 +112,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
     operation = true; try { return await fn(); } finally { operation = false; }
   }
   const installRoot = () => path.resolve(dataDir) === path.join(path.resolve(updater.root || ROOT), 'data');
-  const upgrade = installRoot() ? (version, assertCurrent) => exclusive(async () => {
+  const upgrade = installRoot() ? (version, assertCurrent, reportProgress) => exclusive(async () => {
     function assertReady() {
       assertCurrent();
       if (closing || closed || engine.running || engine.busy || engine.energyRecovery || !['stopped', 'fault'].includes(engine.state))
@@ -125,14 +126,24 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
       const update = await updater.check();
       assertReady();
       if (!update.available || update.latestVersion !== version) throw new Error('签名更新通道当前未提供所选版本');
-      await updater.prepare(version);
-      await installUpdate(version, assertReady);
+      void reportProgress('downloading', 0);
+      const snapshots = setInterval(() => {
+        try {
+          const percent = updater.snapshot?.()?.download?.percent;
+          if (Number.isSafeInteger(percent)) void reportProgress('downloading', Math.min(percent, 99));
+        } catch { /* The download owns its errors. */ }
+      }, 2000);
+      snapshots.unref?.();
+      try { await updater.prepare(version); }
+      finally { clearInterval(snapshots); }
+      await installUpdate(version, assertReady, () => reportProgress('installing'));
     } finally {
       remoteUpgrading = false;
       if (automaticUpdates && !installing && !closing && !closed) updater.startAutomaticChecks();
     }
   }) : undefined;
   const runtimeControl = new RuntimeControl(store, () => config, engine, { factory: rentalFactory, instanceId,
+    collectDiagnostics: signal => collectDiagnostics({ store, root: ROOT, dataDir }, signal),
     idleReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : remotePausing || operation || pool.running ? '本机操作正在进行' : '',
     pauseReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : remotePausing || operation ? '本机操作正在进行' : '',
     startLive: assertCurrent => exclusive(async () => {
@@ -189,9 +200,13 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
     await startPromise?.catch(() => {});
     await stop(() => engine.stopAndWait());
   }
-  async function installUpdate(version, assertCurrent) {
+  async function installUpdate(version, assertCurrent, beforeLaunch) {
     const directory = await updater.readyDirectory(version);
     assertCurrent?.();
+    if (beforeLaunch) {
+      await beforeLaunch();
+      assertCurrent();
+    }
     await updater.launch(directory, dataDir, process.pid, desktop?.pid || 0, assertCurrent);
     installing = true;
     desktop?.onInstalling?.();
