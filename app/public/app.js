@@ -39,8 +39,11 @@ const limitText = value => Number(value) > 0 ? `${num(value)} 个地址` : '无�
 const sunTrx = value => { if (value == null || !/^\d+$/.test(String(value))) return '待核对'; const s = BigInt(value).toString().padStart(7, '0'); return s.slice(0, -6) + (s.slice(-6).replace(/0+$/, '') ? '.' + s.slice(-6).replace(/0+$/, '') : ''); };
 function renderEnergyPlatform(state) {
   const platform = state.energyPlatform || {}, p = platform.policy;
-  $('#energy-runtime-status').hidden = !platform.linked;
-  text('#energy-runtime-status', platform.linked ? (state.resourceWait || (p ? '平台模式：' + (p.effective_mode === 'seamless' ? '无感能量，已有资源优先' : '普通租赁，本地广播') + (p.desired_mode !== p.effective_mode ? ' · 切换中' : '') : '等待同步平台模式')) : '');
+  const status = $('#energy-runtime-status');
+  status.hidden = !platform.linked || state.resourceWait === '平台原订单仍在核对；暂停新发送，保留扫描和队列';
+  status.textContent = status.hidden ? '' : state.resourceWait || (p
+    ? '平台模式：' + (p.effective_mode === 'seamless' ? '无感能量，已有资源优先' : '普通租赁，本地广播') + (p.desired_mode !== p.effective_mode ? ' · 切换中' : '')
+    : '等待同步平台模式');
   text('#energy-connection-state', platform.linked ? `已连接平台 · ${platform.wallet}` : '独立本地模式');
   text('#energy-policy-state', platform.linked ? (platform.error ? platform.error + ' · ' : '') + (p ? `${p.effective_mode === 'seamless' ? '无感能量' : '普通租赁 / 本地广播'} · ${p.desired_mode !== p.effective_mode ? '切换中' : platform.fresh ? '策略有效' : '策略过期，暂停新发送'} · 无感售价 ${sunTrx(p.price_sun)} TRX / 笔 · TRX 停止线 ${sunTrx(p.trx_stop_sun)} / 恢复线 ${sunTrx(p.trx_resume_sun)} · ${p.auto_resume ? '自动恢复开启' : '需平台手动恢复'}${p.low_trx_latched ? ' · 余额保护等待中' : ''} · 版本 ${p.revision}` : '等待平台策略') : '查询、签名与广播均按原本地设置运行，无需平台连接。');
   $('#energy-pair-fields').hidden = Boolean(platform.linked);
