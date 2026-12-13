@@ -59,7 +59,7 @@ class EnergyPolicy {
     const p = this.value;
     if (!p || Date.parse(p.valid_until) <= Date.now()) throw waitError('平台策略已过期，暂停新发送，继续核查原交易');
     if (p.enabled !== true || p.low_trx_latched) throw waitError(p.paused_reason || '平台已暂停此地址的新发送');
-    if (p.desired_mode !== p.effective_mode || (p.transition_state && !['stable', 'active', 'applied'].includes(p.transition_state))) throw waitError('正在切换能量模式，等待在途交易和平台确认');
+    if (p.desired_mode !== p.effective_mode || (p.transition_state && !['stable', 'active', 'applied'].includes(p.transition_state))) throw waitError('模式切换中，暂停新发送并继续核查原交易');
     return p.effective_mode;
   }
   async refreshForSend() { if (this.linked()) await this.sync(); return this.requireMode(); }

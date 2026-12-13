@@ -25,7 +25,10 @@ async function fixture(t, options = {}) {
     async byIntent(id) { calls.query.push(id); return returnedOrder; }, async order(id) { calls.query.push(id); return returnedOrder; },
   };
   const engine = new Engine(store, () => c, cfg => { const chain = new FakeChain(cfg); if (options.lowResources) chain.resources = async () => ({ wallet: chain.wallet, balanceSun: '1000000', energy: 0, bandwidth: 1000 }); chains.push(chain); return chain; }, { executionWaitMs: 0, retryDelayMs: 0 });
-  const policy = new EnergyPolicy(() => c, { factory: () => client, boundary: () => ({ ready: !engine.activeDeliveryId && !store.pending().length && !store.unresolvedEnergyOrders().length, pending_txid: store.pending()[0]?.txid || null }) });
+  const policy = new EnergyPolicy(() => c, { factory: () => client, boundary: () => {
+    const pending = store.pending().filter(row => !store.energyOrder(row.id)?.submitted);
+    return { ready: !engine.activeDeliveryId && !pending.length, pending_txid: pending[0]?.txid || null };
+  } });
   engine.energyPolicy = policy; engine.loop = async () => {};
   t.after(async () => { await policy.close(); await engine.close(); store.close(); fs.rmSync(directory, { recursive: true, force: true }); });
   await engine.start('live');
@@ -257,10 +260,36 @@ test('mode changes preserve scan cursor, queued recipients and counters and neve
   assert.equal(f.engine.metrics.sent, 7); assert.equal(f.store.get(row.id).status, 'queued'); assert.equal(f.engine.config.rpcUrl, f.c.rpcUrl);
 });
 
-test('pending gateway order blocks mode acknowledgement and new signing', async t => {
+test('pending gateway order is reconciled in the background after mode acknowledgement, while new signing stays paused', async t => {
   const f = await fixture(t); f.offer(); await f.engine.sendNext(); f.offer(4);
   f.changePolicy({ revision: 2, desired_mode: 'local', transition_state: 'pending' }); await f.policy.sync(); await f.engine.sendNext();
-  assert.equal(f.calls.ack.at(-1).ready, false); assert.equal(f.calls.submit.length, 1); assert.equal(f.engine.running, true);
+  assert.equal(f.calls.ack.at(-1).ready, true);
+  assert.equal(f.policy.value.effective_mode, 'local');
+  assert.equal(f.calls.submit.length, 1); assert.equal(f.engine.running, true);
+  assert.equal(f.store.unresolvedEnergyOrders().length, 1);
+  assert.match(f.engine.resourceWait, /原订单/);
+});
+
+test('mode acknowledgement still waits for the active send and local pending transactions', async t => {
+  const f = await fixture(t); const order = f.offer(); await f.engine.sendNext();
+  assert.equal(f.store.unresolvedEnergyOrders().length, 1);
+  f.changePolicy({ revision: 2, desired_mode: 'local', transition_state: 'pending' });
+  f.engine.activeDeliveryId = order.id;
+  await f.policy.sync();
+  assert.equal(f.calls.ack.at(-1).ready, false);
+
+  f.engine.activeDeliveryId = null;
+  const local = f.offer(4);
+  f.store.update(local.id, 'pending', { txid: 'b'.repeat(64) });
+  await f.policy.sync();
+  assert.equal(f.calls.ack.at(-1).ready, false);
+  assert.equal(f.calls.ack.at(-1).pending_txid, 'b'.repeat(64));
+
+  f.store.update(local.id, 'failed', { detail: 'synthetic local transaction settled' });
+  await f.policy.sync();
+  assert.equal(f.calls.ack.at(-1).ready, true);
+  assert.equal(f.policy.value.effective_mode, 'local');
+  assert.equal(f.store.unresolvedEnergyOrders().length, 1);
 });
 
 test('expired, disabled or revoked policy blocks new sends while keeping pending queries available', async t => {
@@ -303,6 +332,57 @@ test('manual expired-unconfirmed closure releases the original task without succ
   assert.equal(f.store.offer('live', { to: row.address, txid: 'e'.repeat(64), asset: 'TRX', amount: '150' }, f.c, 12), false);
   await f.engine.sendNext(); assert.equal(f.calls.submit.length, 1); assert.equal(f.calls.admit.length, 1);
   const totals = queryStatistics(f.store.db); assert.equal(totals.totals.count, 0); assert.equal(totals.pending.undated, 0);
+});
+
+test('server mode ACK ignores submitted platform orders but retains local send and transaction gates', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tcl-mode-boundary-'));
+  const c = linked();
+  atomicJson(path.join(directory, 'config.json'), c);
+  let p = policyValue({ revision: 2, desired_mode: 'local', effective_mode: 'seamless', transition_state: 'pending' });
+  const acknowledgements = [];
+  const client = {
+    async policy() { return structuredClone(p); },
+    async ack(input) {
+      acknowledgements.push(structuredClone(input));
+      if (input.ready) p = { ...p, effective_mode: input.mode, transition_state: 'stable' };
+      return structuredClone(p);
+    },
+  };
+  const app = await createApp({ dataDir: directory, automaticUpdates: false, automaticRuntime: false,
+    rentalFactory: () => client, chainFactory: cfg => new FakeChain(cfg) });
+  t.after(async () => { await app.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+
+  app.store.offer('live', { to: address(3), txid: 'e'.repeat(64), asset: 'TRX', amount: '150' }, c, 11);
+  const platformDelivery = app.store.next('live', c);
+  app.store.update(platformDelivery.id, 'pending', { txid: 'f'.repeat(64) });
+  app.store.energyIntent(platformDelivery, c);
+  app.store.updateEnergyOrder(platformDelivery.id, { submitted: 1, txid: 'f'.repeat(64), resolved: 0 });
+  assert.equal(app.store.unresolvedEnergyOrders().length, 1);
+
+  await app.energyPolicy.sync();
+  assert.equal(acknowledgements.at(-1).ready, true);
+  assert.equal(acknowledgements.at(-1).pending_txid, null);
+  assert.equal(app.energyPolicy.value.effective_mode, 'local');
+  assert.equal(app.store.unresolvedEnergyOrders().length, 1);
+
+  p = { ...p, revision: 3, desired_mode: 'seamless', effective_mode: 'local', transition_state: 'pending' };
+  app.engine.activeDeliveryId = 'active-send';
+  await app.energyPolicy.sync();
+  assert.equal(acknowledgements.at(-1).ready, false);
+
+  app.engine.activeDeliveryId = null;
+  app.store.offer('live', { to: address(4), txid: 'a'.repeat(64), asset: 'TRX', amount: '150' }, c, 11);
+  const localDelivery = app.store.next('live', c);
+  app.store.update(localDelivery.id, 'pending', { txid: 'b'.repeat(64) });
+  await app.energyPolicy.sync();
+  assert.equal(acknowledgements.at(-1).ready, false);
+  assert.equal(acknowledgements.at(-1).pending_txid, 'b'.repeat(64));
+
+  app.store.update(localDelivery.id, 'failed', { detail: 'synthetic local transaction settled' });
+  await app.energyPolicy.sync();
+  assert.equal(acknowledgements.at(-1).ready, true);
+  assert.equal(app.energyPolicy.value.effective_mode, 'seamless');
+  assert.equal(app.store.unresolvedEnergyOrders().length, 1);
 });
 
 test('platform binding token is redacted and cannot change via ordinary configuration API', async t => {

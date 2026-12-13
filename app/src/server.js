@@ -79,7 +79,10 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
   }
   const engine = new Engine(store, () => config, chainFactory);
   const energyPolicy = new EnergyPolicy(() => config, { factory: rentalFactory,
-    boundary: () => { const pending = store.pending(); return { ready: !engine.activeDeliveryId && !pending.length && !store.unresolvedEnergyOrders().length, pending_txid: pending[0]?.txid || null }; },
+    boundary: () => {
+      const pending = store.pending().filter(row => !store.energyOrder(row.id)?.submitted);
+      return { ready: !engine.activeDeliveryId && !pending.length, pending_txid: pending[0]?.txid || null };
+    },
     onChange: () => engine.queueWaiter?.() });
   engine.energyPolicy = energyPolicy;
   const pool = new WalletPool(store, dataDir, () => config, (c, group) => engine.getChain(c, group || 'pool'));
