@@ -5,6 +5,9 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { receiptMetrics } = require('./statistics');
 const { LEGACY_EXPIRATION_MS } = require('./delivery-retry');
+// The second recipient of a dual match needs its own internal uniqueness key.
+// Keep the original transaction hash for searches, record details and exports.
+const sourceHash = key => key.replace(/^([a-f0-9]{64}):in$/i, '$1');
 const DELIVERY_SCHEMA = `CREATE TABLE IF NOT EXISTS deliveries(
   id TEXT PRIMARY KEY, mode TEXT NOT NULL, address TEXT NOT NULL, source_tx TEXT NOT NULL,
   source_asset TEXT NOT NULL, source_amount TEXT NOT NULL, token TEXT NOT NULL, amount TEXT NOT NULL,
@@ -20,6 +23,8 @@ class Store {
       CREATE TABLE IF NOT EXISTS legacy_addresses(address TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS legacy_transactions(txid TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS watch_intake(
+        address TEXT PRIMARY KEY, asset_scope TEXT NOT NULL, live_pending INTEGER NOT NULL, simulate_pending INTEGER NOT NULL);
       ${DELIVERY_SCHEMA}
       CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT,time TEXT NOT NULL,level TEXT NOT NULL,message TEXT NOT NULL);`);
     try {
@@ -114,6 +119,42 @@ class Store {
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE');
     try { const out = fn(); this.db.exec('COMMIT'); return out; } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+  syncWatchList(config) {
+    // On the first launch after upgrading the existing list is the baseline.
+    // Replaying the saved config after a crash must never reset completed checks.
+    const scope = config.tokenContract ? config.assetType + ':' + config.tokenContract : '';
+    const pending = this.getMeta('watch-intake-initialized') ? 1 : 0;
+    const added = [];
+    this.transaction(() => {
+      const register = this.db.prepare(`INSERT INTO watch_intake VALUES(?,?,?,?)
+        ON CONFLICT(address) DO UPDATE SET asset_scope=excluded.asset_scope
+        WHERE watch_intake.asset_scope='' AND excluded.asset_scope!='' AND watch_intake.live_pending=1`);
+      for (const address of config.watchedAddresses) {
+        if (register.run(address, scope, pending, pending).changes && pending && scope) added.push(address);
+      }
+      if (!pending) this.setMeta('watch-intake-initialized', true);
+    });
+    return added;
+  }
+  skipFundedWatch(config, address) {
+    this.db.prepare(`UPDATE watch_intake SET live_pending=0,simulate_pending=0
+      WHERE address=? AND asset_scope=? AND live_pending=1 AND simulate_pending=1`)
+      .run(address, config.assetType + ':' + config.tokenContract);
+  }
+  pendingWatch(mode, config) {
+    const active = new Set(config.watchedAddresses);
+    const flag = mode === 'live' ? 'live_pending' : 'simulate_pending';
+    return this.db.prepare(`SELECT address FROM watch_intake WHERE ${flag}=1 AND asset_scope=? ORDER BY rowid`)
+      .all(config.assetType + ':' + config.tokenContract).map(row => row.address).filter(address => active.has(address));
+  }
+  finishWatch(mode, config, address, eligible) {
+    const flag = mode === 'live' ? 'live_pending' : 'simulate_pending';
+    return this.transaction(() => {
+      const changed = this.db.prepare(`UPDATE watch_intake SET ${flag}=0 WHERE address=? AND asset_scope=? AND ${flag}=1`)
+        .run(address, config.assetType + ':' + config.tokenContract).changes;
+      return Boolean(changed && eligible && this.offer(mode, { to: address, txid: 'watch:' + address, asset: 'WATCH', amount: '0' }, config, null));
+    });
   }
   hasRecipient(mode, address, txid, config) {
     return Boolean((!this.getMeta('legacyAddressesClearedAt') && this.db.prepare('SELECT 1 FROM legacy_addresses WHERE address=?').get(address))
@@ -269,6 +310,7 @@ class Store {
   }
   record(id) {
     const row = this.get(id); if (!row) return null;
+    row.source_tx = sourceHash(row.source_tx);
     row.retry = this.db.prepare('SELECT attempts,exhausted,retry_after FROM delivery_retry WHERE delivery_id=?').get(row.id) || null;
     row.energyOrder = this.energyOrder(row.id);
     if (row.energyOrder) row.energyOrder.first_submit_error = this.getMeta('delivery-platform-submit-error:' + row.id);
@@ -367,4 +409,4 @@ class Store {
   }
   close() { this.db.close(); }
 }
-module.exports = { Store };
+module.exports = { Store, sourceHash };

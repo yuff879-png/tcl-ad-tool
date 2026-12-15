@@ -8,7 +8,8 @@ const DEFAULTS = {
   rpcUrl: 'https://api.trongrid.io', privateKey: '', apiKey: '',
   tokenContract: '', usdtContract: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
   watchedAddresses: [], blacklist: [], sendAmount: '168', minUsdt: '50', minTrx: '150',
-  watchTrx: true, watchUsdt: true, minEnergy: 100000, feeLimitTrx: '30', reserveTrx: '5',
+  watchTrx: true, watchUsdt: true, watchIncoming: true, watchOutgoing: true,
+  minEnergy: 100000, feeLimitTrx: '30', reserveTrx: '5',
   pollSeconds: 3, sendIntervalSeconds: 2, maxPerRun: 0, maxCatchUpBlocks: 2000,
   restartScanMode: 'latest', unfinishedPolicy: 'skip',
   autoResumeEnergy: false, energyRecoverySeconds: 120,
@@ -86,6 +87,7 @@ function validate(c, mode = 'save') {
   }
   if (mode !== 'save' && !c.watchedAddresses.length) errors.push('请先添加至少一个监听地址');
   if (typeof c.watchTrx !== 'boolean' || typeof c.watchUsdt !== 'boolean' || (!c.watchTrx && !c.watchUsdt)) errors.push('至少启用一种转账监听');
+  if (typeof c.watchIncoming !== 'boolean' || typeof c.watchOutgoing !== 'boolean' || (!c.watchIncoming && !c.watchOutgoing)) errors.push('请至少启用一个监听方向');
   for (const [key, precision] of [['sendAmount', 36], ['trc10SendAmount', 6], ['minUsdt', 6], ['minTrx', 6], ['feeLimitTrx', 6], ['reserveTrx', 6]]) {
     try { if (decimalUnits(c[key], precision) <= 0n && ['sendAmount', 'trc10SendAmount', 'feeLimitTrx'].includes(key)) throw new Error(); }
     catch { errors.push(`${key} 金额格式或精度不正确`); }
@@ -117,7 +119,8 @@ function publicConfig(c) {
 }
 function fingerprint(c, mode) {
   return crypto.createHash('sha256').update(JSON.stringify([c.rpcUrl, c.tokenContract, c.usdtContract,
-    c.watchedAddresses, c.blacklist, c.minUsdt, c.minTrx, c.watchTrx, c.watchUsdt, mode])).digest('hex');
+    c.watchedAddresses, c.blacklist, c.minUsdt, c.minTrx, c.watchTrx, c.watchUsdt,
+    c.watchIncoming, c.watchOutgoing, mode])).digest('hex');
 }
 function effectiveConfig(c) {
   return c.assetType === 'TRC10' ? { ...c, tokenContract: c.tokenId, sendAmount: c.trc10SendAmount } : { ...c };

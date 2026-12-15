@@ -54,6 +54,15 @@ class Trc10Chain extends Chain {
     return { contract: String(token), tokenId: String(token), assetType: 'TRC10', decimals: info.precision ?? 0,
       symbol: decode(info.abbr || info.name) || 'TRC10', name: decode(info.name), issuer: TronWeb.address.fromHex(info.owner_address), rawBalance: null, balance: null };
   }
+  async recipientBalance(address) {
+    const account = await this.account(address);
+    if (!account) throw new Error('未查到监听地址的有效账户');
+    if (account.assetV2 === undefined) return 0;
+    if (!Array.isArray(account.assetV2) || account.assetV2.some(entry => !entry || !/^\d+$/.test(String(entry.key)))) throw new Error('TRC10 账户资产列表异常');
+    const matches = account.assetV2.filter(entry => String(entry.key) === String(this.config.tokenId));
+    if (matches.length > 1) throw new Error('TRC10 账户资产重复');
+    return matches.length ? matches[0].value : 0;
+  }
   async inspectWallet(address, token = this.config.tokenId) {
     const account = await this.account(address);
     if (!account) return { wallet: address, activated: false, balanceSun: '0', rawBalance: '0', freeBandwidth: 0, stakedBandwidth: 0, checkedAt: new Date().toISOString() };

@@ -69,6 +69,55 @@ test('live start requires one-time confirmation tied to unchanged config', async
   await app.engine.loopPromise;
   assert.equal((await request('/api/start', { mode: 'live', confirmationToken: fresh.confirmationToken })).status, 400);
 });
+test('intake checks balances while paused, skips funded wallets and checks zero again before sending', async t => {
+  const reads = [], funded = address(4), empty = address(5), offline = address(6);
+  const { app, request } = await appFixture(t, { chainFactory: c => {
+    const chain = new FakeChain(c);
+    chain.head = async () => 11;
+    chain.recipientBalance = async target => {
+      reads.push(target);
+      if (reads.length <= 3) {
+        if (target === offline) throw new Error('timeout');
+        return target === funded ? 1n : 0n;
+      }
+      return target === empty ? 1n : 0n;
+    };
+    return chain;
+  } });
+  const input = { watchedAddresses: [address(2), funded, empty, offline] };
+  assert.equal((await request('/api/config', input)).status, 200); await app.engine.watchPreview;
+  assert.deepEqual(reads, [funded, empty, offline]);
+  assert.equal(app.engine.running, false); assert.equal(app.store.records().total, 0);
+  await request('/api/config', input); await app.engine.watchPreview;
+  assert.equal(reads.length, 3);
+  const check = await (await request('/api/prepare', {})).json(); assert.equal(check.watchPending, 2);
+  await request('/api/start', { mode: 'live', confirmationToken: check.confirmationToken });
+  await app.engine.loopPromise;
+  assert.deepEqual(reads, [funded, empty, offline, empty, offline]);
+  assert.deepEqual(app.store.records().items.map(r => r.address), [offline]);
+});
+test('saving a new watch records one pending check, defers broadcasts and shows the count on prepare', async t => {
+  const { app, request } = await appFixture(t, { chainFactory: c => {
+    const chain = new FakeChain(c);
+    chain.head = async () => 11; chain.recipientBalance = async () => 0n;
+    return chain;
+  } });
+  const before = await (await request('/api/prepare', {})).json();
+  assert.equal(before.watchPending, 0);
+  assert.equal((await request('/api/config', { watchOutgoing: false, watchIncoming: false })).status, 400);
+  const saved = await (await request('/api/config', { watchedAddresses: [address(2), address(4), address(4)], watchOutgoing: false })).json();
+  assert.equal(saved.watchIncoming, true); assert.equal(saved.watchOutgoing, false);
+  assert.equal((await request('/api/start', { mode: 'live', confirmationToken: before.confirmationToken })).status, 400);
+  const checked = await (await request('/api/prepare', {})).json();
+  assert.equal(checked.watchPending, 1); assert.equal(app.store.records().total, 0);
+  assert.equal((await request('/api/start', { mode: 'live', confirmationToken: checked.confirmationToken })).status, 200);
+  await app.engine.loopPromise;
+  const row = app.store.records().items[0];
+  assert.equal(row.address, address(4)); assert.equal(row.source_asset, 'WATCH'); assert.equal(row.status, 'confirmed');
+  const csv = await (await request('/api/export')).text();
+  assert.match(csv, /监听入库/); assert.doesNotMatch(csv, /watch:/);
+  assert.equal((await (await request('/api/prepare', {})).json()).watchPending, 0);
+});
 test('simulate full API flow and backup yields consistent database/config files', async t => {
   const { app, request } = await appFixture(t);
   assert.equal((await request('/api/start', { mode: 'simulate' })).status, 200); await app.engine.loopPromise;

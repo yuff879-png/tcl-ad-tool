@@ -95,7 +95,22 @@ function go(page) {
 $$('.nav').forEach(el => el.addEventListener('click', () => go(el.dataset.page)));
 $$('[data-go]').forEach(el => el.addEventListener('click', () => go(el.dataset.go)));
 function list(value) { return [...new Set(value.split(/[\s,，;；]+/).map(v => v.trim()).filter(Boolean))]; }
+function watchDirection({ watchIncoming = true, watchOutgoing = true }) {
+  if (watchIncoming && watchOutgoing) return '双向监听';
+  return watchIncoming ? '仅转入' : watchOutgoing ? '仅转出' : '未选择';
+}
+function watchTargets({ watchIncoming = true, watchOutgoing = true }) {
+  return [watchIncoming && '收款时投给付款方', watchOutgoing && '付款时投给收款方'].filter(Boolean).join('，');
+}
+function renderWatchDirections() {
+  const directions = { watchIncoming: $('[name=watchIncoming]').checked, watchOutgoing: $('[name=watchOutgoing]').checked };
+  text('#watch-direction-badge', watchDirection(directions));
+  const targets = watchTargets(directions);
+  text('#address-editor-description', addressGroup === 'black' ? '不会向黑名单地址投放。' :
+    targets ? `监听地址的转账达标后，${targets}。` : '请至少开启一个监听方向。');
+}
 function updateAddressCounts() {
+  renderWatchDirections();
   const watched = list($('#watched-addresses').value).length, blocked = list($('#blacklist').value).length;
   text('#watched-count', watched); text('#blacklist-count', blocked);
   text('#watch-count-card', num(watched)); text('#black-count-card', num(blocked));
@@ -120,7 +135,7 @@ function markDirty() { dirty = true; renderDirty(); updateAddressCounts(); updat
 function fillConfig(config) {
   for (const input of $$('#settings-form [name]')) {
     if (input.name === 'limitMode') continue;
-    if (input.type === 'checkbox') input.checked = Boolean(config[input.name]);
+    if (input.type === 'checkbox') input.checked = Boolean(config[input.name] ?? input.defaultChecked);
     else if (input.type === 'radio') input.checked = input.value === config[input.name];
     else input.value = config[input.name] ?? '';
   }
@@ -150,6 +165,9 @@ function configInput() {
   return result;
 }
 function validateSettings() {
+  if (!$('[name=watchIncoming]').checked && !$('[name=watchOutgoing]').checked) {
+    editWatchDirections(); toast('请至少开启一个监听方向', true); return false;
+  }
   const invalid = $$('#settings-form input, #settings-form select').find(el => !el.disabled && !el.checkValidity());
   if (invalid) { go('settings'); const panel = invalid.closest('[data-settings-panel]'); if (panel) selectSettingsGroup(panel.dataset.settingsPanel); invalid.reportValidity(); toast('请检查标出的参数后再保存', true); return false; }
   return true;
@@ -157,7 +175,10 @@ function validateSettings() {
 async function save() {
   const input = configInput();
   if (snapshot && input.assetType !== snapshot.config.assetType && !await modal('切换到 ' + input.assetType + '？', '<p>一次只运行一种投放类型。当前已广播交易继续后台核查，不自动补发；切换后请重新预检并手动启动。</p>', '确认切换并保存')) return;
-  const config = await api('config', input); fillConfig(config); toast('设置已保存');
+  const previous = new Set(snapshot?.config.watchedAddresses);
+  const hasNewWatch = input.watchedAddresses.some(address => !previous.has(address));
+  const config = await api('config', input); fillConfig(config);
+  toast(hasNewWatch ? '已保存。首次入库会检查广告代币余额，正式启动后只给零余额地址投放一次。' : '设置已保存');
 }
 $('#settings-form').addEventListener('input', markDirty);
 $('#limit-enabled').addEventListener('change', () => {
@@ -304,7 +325,9 @@ async function stopRecordRetry() {
 }
 function recordDetails(row) {
   const state = statuses[row.status] || [row.status, 'neutral'];
-  return details([['状态', state[0]], ['收款地址', row.address], ['广告合约', row.token], ['投放数量', row.amount], ['来源', row.source_kind === 'manual' ? '手动批量投放 · ' + row.manual_batch_id : '链上扫描'], ['触发交易哈希', row.source_asset === 'MANUAL' ? '手动添加，无触发交易' : row.source_tx], ['投放交易哈希', row.txid || '未广播'],
+  const source = row.source_kind === 'manual' ? '手动批量投放 · ' + row.manual_batch_id : row.source_asset === 'WATCH' ? '监听地址首次入库' : '链上扫描';
+  const trigger = row.source_asset === 'MANUAL' ? '手动添加，无触发交易' : row.source_asset === 'WATCH' ? '首次入库，无触发交易' : row.source_tx;
+  return details([['状态', state[0]], ['投放地址', row.address], ['广告合约', row.token], ['投放数量', row.amount], ['来源', source], ['触发交易哈希', trigger], ['投放交易哈希', row.txid || '未广播'],
     ...(row.manual_repeat ? [['本次地址处理', '已确认向历史地址再次投放；原记录与去重保留']] : []),
     ['发送尝试', row.energyOrder?.submitted ? '平台提交；不在本地重发' : row.retry ? `${row.retry.attempts} / 4 次（首次 + 最多补试 3 次）${row.retry.exhausted ? '；已停止重试' : ''}` : '旧版记录，首次处理时补齐'],
     ['地址去重', row.dedupe_cleared_at ? `已于 ${time(row.dedupe_cleared_at)} 解除，历史明细保留` : '保留'], ['记录说明', row.detail], ['更新时间', time(row.updated_at)]])
@@ -458,6 +481,8 @@ $('#start').addEventListener('click', () => act(async () => {
   if (selectedMode === 'live') {
     const p = await api('prepare', {}); confirmationToken = p.confirmationToken;
     const yes = await modal('确认开始正式投放', details([['投放钱包', p.config.assetType === 'TRC10' ? 'TRC10 钱包池' : p.resources.wallet], ['广告合约', p.token.contract], ['代币 / 精度', `${p.token.symbol} / ${p.token.decimals}`],
+      ['监听方向', watchTargets(p.config)],
+      ...(p.watchPending > 0 ? [['首次入库', `${num(p.watchPending)} 个地址待查广告代币余额，仅向余额为零的地址投放一次`]] : []),
       ['每地址数量', p.config.assetType === 'TRC10' ? p.config.trc10SendAmount : p.config.sendAmount], ['本次地址上限', limitText(p.config.maxPerRun)], ['重新启动扫描', p.config.restartScanMode === 'latest' ? '最新已确认区块' : '接着上次区块扫描'], ['中断前未发送地址', p.config.unfinishedPolicy === 'skip' ? '不补发，略过旧等待队列' : '补发等待队列'], [p.config.assetType === 'TRC10' ? '投放资源' : '能量费上限', p.config.assetType === 'TRC10' ? '只用免费带宽，不足等待' : `${p.config.feeLimitTrx} TRX / 笔`], ['投放类型', p.config.assetType], ['监听节点', p.config.rpcUrl]])
       + (p.config.assetType === 'TRC20' ? details([['能量恢复后自动继续', p.config.autoResumeEnergy ? `已开启 · 每 ${p.config.energyRecoverySeconds} 秒检查；恢复后扫最新区块，旧交易不补发` : '未开启']]) : '')
       + '<div class="modal-warning">启动后会根据监听规则自动发送真实代币。执行成功后按间隔继续，最终确认由后台核查；自定义上限包含本次补发的等待队列。手续费以链上实际扣费为准。此确认 2 分钟内有效。</div>', '确认并开始投放', true);
@@ -577,6 +602,8 @@ function renderState(state) {
   text('#energy-threshold', seamlessEnergy ? '已有能量优先使用，不足时由平台按需补能' : `最低要求 ${num(c.minEnergy)} 能量${state.wallet ? energyLow ? ' · 需补充资源' : ' · 已满足' : ' · 尚未预检'}`);
   text('#wallet-note', state.wallet ? `资源更新：${time(state.wallet.checkedAt)} · 可用带宽 ${num(state.wallet.bandwidth)}` : '点击「只读预检」读取余额、资源和代币精度');
   text('#rule-threshold', [c.watchTrx ? `TRX ≥ ${c.minTrx}` : '', c.watchUsdt ? `USDT ≥ ${c.minUsdt}` : ''].filter(Boolean).join(' / '));
+  text('#rule-direction', watchDirection(c) + ' · 投给对方');
+  $('#rule-direction').title = watchTargets(c);
   text('#rule-amount', `${c.assetType === 'TRC10' ? c.trc10SendAmount : c.sendAmount} ${token?.symbol || '代币'}`); text('#rule-addresses', `${c.watchedAddresses.length} / ${c.blacklist.length} 个地址`); text('#rule-limit', limitText(c.maxPerRun));
   text('#overview-limit', limitText(c.maxPerRun));
   text('#overview-restart', c.restartScanMode === 'latest' ? '最新已确认区块' : '接着上次区块扫描');
@@ -630,7 +657,10 @@ async function loadRecords() {
   for (const row of result.items) {
     const state = statuses[row.status] || [row.status, 'neutral'];
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td><span class="record-time">${escapeHtml(time(row.created_at))}<small>${row.mode === 'live' ? '正式投放' : '模拟监听'} · 本机时间</small></span></td><td title="${escapeHtml(row.address)}"><code class="address-value">${escapeHtml(short(row.address))}</code></td><td class="number">${row.source_kind === 'manual' ? '<span class="badge purple">手动批量</span>' : escapeHtml(row.source_amount) + '<span class="cell-unit">' + escapeHtml(row.source_asset) + '</span>'}</td><td class="number quantity-cell">${escapeHtml(row.amount)}<small class="record-token" title="${escapeHtml(row.token)}">${escapeHtml(short(row.token))}</small></td><td><span class="badge ${state[1]}"><span class="dot"></span>${escapeHtml(state[0])}</span></td><td class="align-right"><button class="text-button">${row.manualRetry?.canPrepare ? '补发 / 查看' : row.recovery?.can_recheck ? '核查 / 处理' : '查看'} ${uiIcon('chevron-right')}</button></td>`;
+    const trigger = row.source_kind === 'manual' ? '<span class="badge purple">手动批量</span>'
+      : row.source_asset === 'WATCH' ? '<span class="badge purple">首次入库</span>'
+        : escapeHtml(row.source_amount) + '<span class="cell-unit">' + escapeHtml(row.source_asset) + '</span>';
+    tr.innerHTML = `<td><span class="record-time">${escapeHtml(time(row.created_at))}<small>${row.mode === 'live' ? '正式投放' : '模拟监听'} · 本机时间</small></span></td><td title="${escapeHtml(row.address)}"><code class="address-value">${escapeHtml(short(row.address))}</code></td><td class="number">${trigger}</td><td class="number quantity-cell">${escapeHtml(row.amount)}<small class="record-token" title="${escapeHtml(row.token)}">${escapeHtml(short(row.token))}</small></td><td><span class="badge ${state[1]}"><span class="dot"></span>${escapeHtml(state[0])}</span></td><td class="align-right"><button class="text-button">${row.manualRetry?.canPrepare ? '补发 / 查看' : row.recovery?.can_recheck ? '核查 / 处理' : '查看'} ${uiIcon('chevron-right')}</button></td>`;
     tr.querySelector('button').addEventListener('click', () => showRecordDetail(row));
     $('#records-body').append(tr);
   }
@@ -937,12 +967,17 @@ function selectSettingsGroup(group) {
   $$('[data-settings]').forEach(el => { const selected = el.dataset.settings === group; el.setAttribute('aria-selected', String(selected)); el.tabIndex = selected ? 0 : -1; });
   $$('[data-settings-panel]').forEach(el => { el.hidden = el.dataset.settingsPanel !== group; });
 }
+function editWatchDirections() {
+  go('settings'); selectSettingsGroup('token');
+  $('#watch-directions').scrollIntoView({ block: 'center' });
+  $('[name=watchIncoming]').focus({ preventScroll: true });
+}
+$('#edit-watch-directions').addEventListener('click', editWatchDirections);
 function selectAddressGroup(group) {
   addressGroup = group;
   $$('[data-address-tab]').forEach(el => { const selected = el.dataset.addressTab === group; el.setAttribute('aria-selected', String(selected)); el.tabIndex = selected ? 0 : -1; });
   $$('[data-address-panel]').forEach(el => { el.hidden = el.dataset.addressPanel !== group; });
   text('#address-editor-title', group === 'watch' ? '监听名单' : '黑名单');
-  text('#address-editor-description', group === 'watch' ? '地址参与转入或转出时检查金额，达标后向原交易收款人投放。' : '黑名单中的收款地址不会接收广告代币；同时自动跳过自身和历史地址。');
   updateAddressCounts();
 }
 function renderStatisticsTrend(items) {
@@ -956,7 +991,7 @@ function renderStatisticsTrend(items) {
   $('#trend').classList.toggle('no-data', !items.length);
 }
 function recordTimeline(row) {
-  const stages = [{ label: row.source_kind === 'manual' ? '手动批次已确认，进入优先队列' : '规则命中，已生成投放记录', done: true }];
+  const stages = [{ label: row.source_kind === 'manual' ? '手动批次已确认，进入优先队列' : row.source_asset === 'WATCH' ? '监听地址首次入库，广告代币余额为零' : '规则命中，已生成投放记录', done: true }];
   if (row.txid) stages.push({ label: '已准备交易哈希；发送状态以回执为准', done: true });
   if (['executed', 'confirmed'].includes(row.status)) stages.push({ label: '执行成功，已核对到账金额', done: true });
   const final = { confirmed: ['已最终确认到账', true], executed: ['后台核查最终确认及实际消耗', false],

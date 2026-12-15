@@ -42,8 +42,9 @@ test('wallet-free simulation supplies a public caller for constant RPC calls wit
   assert.equal(chain.wallet, ''); assert.equal(chain.tron.defaultAddress.base58, c.tokenContract);
   assert.ok(!chain.tron.defaultPrivateKey); assert.equal(await chain.resources(), null);
 });
-test('TRX threshold inclusive and recipient always actual transaction recipient', () => {
+test('TRX threshold inclusive and outgoing watch targets the transaction recipient', () => {
   const rows = decodeCandidates(trxBlock(), config()); assert.equal(rows.length, 1); assert.equal(rows[0].to, address(3));
+  assert.deepEqual(rows[0].recipients, [address(3)]);
   assert.equal(decodeCandidates(trxBlock(), config({ minTrx: '150.000001' })).length, 0);
 });
 test('USDT ABI decode preserves 41 network prefix and amount precision', () => {

@@ -59,10 +59,11 @@ class RuntimeControl {
     catch (error) { return redact(error.message, this.getConfig()).slice(0, 500); }
     return '';
   }
-  upgradeBlockReason() {
+  upgradeBlockReason(allowRunning = false) {
     if (this.closed) return '程序正在退出';
     const reason = this.idleReason();
     if (reason) return reason;
+    if (allowRunning && ['running', 'energy_wait'].includes(this.engine.state)) return '';
     if (!['stopped', 'fault'].includes(this.engine.state) || this.engine.running || this.engine.busy || this.engine.energyRecovery) return '请先暂停 TCL 并取消自动恢复';
     if (this.pendingCount()) return '存在待确认交易，请先完成核查';
     return '';
@@ -121,13 +122,17 @@ class RuntimeControl {
     }
   }
   upgradeProgress(client, command, guard, revoke) {
-    let inFlight, lastPercent = -1, installing = false, unavailable = false;
+    let inFlight, lastPercent = -1, draining = false, installing = false, unavailable = false;
     return {
       report: async (stage, percent) => {
         if (unavailable || installing || typeof client.commandProgress !== 'function') return;
         try { guard(); } catch { return; }
         if (stage === 'downloading') {
-          if (inFlight || !Number.isSafeInteger(percent) || percent < 0 || percent > 99 || percent <= lastPercent) return;
+          if (draining || inFlight || !Number.isSafeInteger(percent) || percent < 0 || percent > 99 || percent <= lastPercent) return;
+        } else if (stage === 'draining') {
+          if (draining) return;
+          draining = true;
+          inFlight?.abort();
         } else if (stage === 'installing') {
           installing = true;
           inFlight?.abort();
@@ -154,7 +159,7 @@ class RuntimeControl {
       close: () => inFlight?.abort(),
     };
   }
-  async execute(binding, command, serverTime, requestedAt) {
+  async execute(binding, command, serverTime, requestedAt, allowRunningUpgrade = false) {
     const key = this.commandKey(binding, command), previous = this.store.getMeta(key);
     if (previous) {
       if (previous.result) this.results.set(command.id, { binding, result: previous.result, key });
@@ -164,7 +169,7 @@ class RuntimeControl {
       let deadline = this.validateCommand(command, serverTime, requestedAt);
       this.assertCurrent(binding, command, deadline);
       const blocked = command.action === 'pause' ? this.pauseReason()
-        : command.action === 'upgrade' ? this.upgradeBlockReason() : this.startBlockReason();
+        : command.action === 'upgrade' ? this.upgradeBlockReason(allowRunningUpgrade) : this.startBlockReason();
       if (blocked) throw new Error(blocked);
       // Durably burn the command before attempting the claim. If its response
       // is lost, this process must not retry the action using a later response.
@@ -187,6 +192,10 @@ class RuntimeControl {
         this.engine.log('info', '已按平台确认暂停任务；后续需重新确认启动');
       } else if (command.action === 'upgrade') {
         const longDownload = claim.remote_upgrade_download_seconds === UPGRADE_DOWNLOAD_SECONDS;
+        const background = allowRunningUpgrade && claim.upgrade_while_running_supported === true && longDownload
+          && ['running', 'energy_wait'].includes(this.engine.state);
+        const reason = this.upgradeBlockReason(background);
+        if (reason) throw new Error(reason);
         let upgradeDeadline = claimAt + (longDownload ? UPGRADE_DOWNLOAD_SECONDS * 1000 : UPGRADE_TIMEOUT_MS);
         const active = longDownload ? { id: command.id, afterSequence: this.sequence, lastContact: claimAt, revoked: false } : null;
         this.activeUpgrade = active;
@@ -201,7 +210,7 @@ class RuntimeControl {
           await this.upgrade(command.target_version, current, (stage, percent) => {
             if (longDownload && stage === 'installing') upgradeDeadline = Math.min(upgradeDeadline, this.monotonic() + UPGRADE_TIMEOUT_MS);
             return progress.report(stage, percent);
-          });
+          }, background);
         } finally { this.activeUpgrade = null; progress.close(); }
       } else {
         await this.startLive(guard);
@@ -296,7 +305,8 @@ class RuntimeControl {
           () => !this.closed && this.instanceId === instanceId && this.unchanged(binding));
         await this.flushResults();
         if (response?.command && !this.execution) {
-          this.execution = this.execute(binding, response.command, response.server_time, requestedAt)
+          this.execution = this.execute(binding, response.command, response.server_time, requestedAt,
+            response.upgrade_while_running_supported === true)
             .catch(error => { this.error = redact(error.message, this.getConfig()).slice(0, 500); })
             .finally(() => { this.execution = null; });
         }

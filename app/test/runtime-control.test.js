@@ -224,7 +224,7 @@ test('upgrade advertises support on a compatible server and hands off only once 
   assert.equal(f.calls.starts, 0);
 });
 
-test('upgrade rejects a stale process, invalid or nonnewer target, and live or unresolved work', async t => {
+test('legacy upgrade rejects a stale process, invalid or nonnewer target, and live or unresolved work', async t => {
   for (const change of [
     f => { f.state.command.instance_id = crypto.randomUUID(); },
     f => { f.state.command.target_version = currentVersion; },
@@ -289,6 +289,106 @@ test('server upgrade checks the exact signed channel target, prepares it and use
   assert.equal(f.chains.reduce((n, item) => n + item.signed + item.broadcasts, 0), 0);
 });
 
+function permitRunningUpgrade(f) {
+  const { runtime, claimCommand } = f.client;
+  let id;
+  f.client.runtime = async report => ({ ...await runtime(report), upgrade_while_running_supported: true, active_upgrade_id: id });
+  f.client.claimCommand = async (...args) => {
+    const claimed = await claimCommand(...args); id = claimed.command.id;
+    return { ...claimed, upgrade_while_running_supported: true, remote_upgrade_download_seconds: 86400 };
+  };
+}
+test('running upgrade keeps live work going until verification, drains the current send and hands off paused', async t => {
+  let entered, release, settle, draining;
+  const downloading = new Promise(r => { entered = r; }), gate = new Promise(r => { release = r; });
+  const stopped = new Promise(r => { draining = r; }), send = new Promise(r => { settle = r; });
+  const stages = [], checks = [];
+  const f = await appFixture(t, { remoteUpgrade: true, makeUpdater: root => ({ root,
+    check: async () => ({ available: true, latestVersion: targetVersion }),
+    prepare: async () => { entered(); await gate; },
+    readyDirectory: async () => { checks.push(f.app.engine.running); return 'verified'; },
+    launch: async (directory, data, pid, desktop, guard) => {
+      guard(); assert.equal(directory, 'verified'); checks.push(f.app.engine.running);
+      assert.equal(f.app.engine.busy, false); assert.equal(f.app.engine.activeDeliveryId, null);
+      assert.equal(f.app.engine.energyRecovery, null); assert.equal(f.app.engine.state, 'stopped');
+    }
+  }) });
+  permitRunningUpgrade(f);
+  const e = f.app.engine;
+  e.loop = async () => {
+    e.activeDeliveryId = 'in-flight';
+    while (e.running) await e.wait(60000);
+    draining(); await send; e.activeDeliveryId = null; e.state = 'stopped';
+  };
+  await e.start('live');
+  const c = linked();
+  f.app.store.offer('live', { to: address(12), txid: '7'.repeat(64), asset: 'TRX', amount: '150' }, c, 10);
+  const row = f.app.store.next('live');
+  f.app.store.update(row.id, 'pending', { txid: '8'.repeat(64) });
+  f.client.commandProgress = async (id, body) => { stages.push(body.stage); };
+  try {
+    await f.offer({ action: 'upgrade', target_version: targetVersion }); await downloading;
+    assert.equal(e.running, true); assert.equal(e.mode, 'live'); assert.equal(e.installPending, false);
+    await f.app.runtimeControl.sync();
+    assert.equal(f.requests.at(-1).state, 'running');
+    release(); await stopped;
+    assert.deepEqual(stages, ['downloading', 'draining']); assert.equal(e.busy, true);
+    assert.equal(e.installPending, true); assert.deepEqual(checks, [true]);
+  } finally { release(); settle(); await f.app.runtimeControl.execution; }
+  assert.deepEqual(stages, ['downloading', 'draining', 'installing']);
+  assert.deepEqual(checks, [true, false]); assert.deepEqual(f.results, []);
+  assert.equal(f.app.store.get(row.id).status, 'pending');
+  assert.equal(f.chains.reduce((n, c) => n + c.signed + c.broadcasts, 0), 0);
+});
+test('download errors, bad package or revoked claim leave the running campaign alone', async t => {
+  for (const cause of ['download', 'verification', 'revoked', 'unsupported']) {
+    let launches = 0;
+    const f = await appFixture(t, { remoteUpgrade: true, makeUpdater: root => ({ root,
+      check: async () => ({ available: true, latestVersion: targetVersion }),
+      prepare: async () => {
+        if (cause === 'download') throw new Error('下载超时');
+        if (cause === 'revoked') f.app.runtimeControl.invalidate();
+      },
+      readyDirectory: async () => { if (cause === 'verification') throw new Error('校验失败'); return 'verified'; },
+      launch: async () => { launches++; }
+    }) });
+    const original = f.client.claimCommand;
+    permitRunningUpgrade(f);
+    if (cause === 'unsupported') f.client.claimCommand = original;
+    await f.app.engine.start('live');
+    await f.offer({ action: 'upgrade', target_version: targetVersion }); await f.app.runtimeControl.execution;
+    assert.equal(f.results[0].status, 'failed'); assert.equal(launches, 0);
+    assert.equal(f.app.engine.running, true); assert.equal(f.app.engine.installPending, false);
+  }
+});
+test('local pause takes priority during a background update and cancels its installer', async t => {
+  let enter, release;
+  const entered = new Promise(r => { enter = r; }), gate = new Promise(r => { release = r; });
+  let launches = 0;
+  const f = await appFixture(t, { remoteUpgrade: true, makeUpdater: root => ({ root,
+    check: async () => ({ available: true, latestVersion: targetVersion }),
+    prepare: async () => { enter(); await gate; }, stopDownload: async () => release(),
+    readyDirectory: async () => 'verified', launch: async () => { launches++; }
+  }) });
+  permitRunningUpgrade(f);
+  await f.app.engine.start('simulate');
+  await f.offer({ action: 'upgrade', target_version: targetVersion }); await entered;
+  assert.equal((await f.request('/api/stop', {})).status, 200); await f.app.runtimeControl.execution;
+  assert.equal(launches, 0); assert.equal(f.app.engine.running, false); assert.equal(f.results[0].status, 'failed');
+});
+test('running upgrade cancels automatic recovery and releases the installation lock on launch failure', async t => {
+  const f = await appFixture(t, { remoteUpgrade: true, makeUpdater: root => ({ root,
+    check: async () => ({ available: true, latestVersion: targetVersion }), prepare: async () => {},
+    readyDirectory: async () => 'verified', launch: async () => { throw new Error('进度窗口启动失败'); }
+  }) });
+  permitRunningUpgrade(f);
+  const e = f.app.engine; e.state = 'energy_wait'; e.energyRecovery = { status: {} }; e.energyRecoveryAllowed = true;
+  await f.offer({ action: 'upgrade', target_version: targetVersion }); await f.app.runtimeControl.execution;
+  assert.match(f.results[0].detail, /进度窗口启动失败/);
+  assert.equal(e.energyRecovery, null); assert.equal(e.energyRecoveryAllowed, false);
+  assert.equal(e.installPending, false); assert.equal(e.running, false);
+  assert.equal((await f.request('/api/config', { sendAmount: '999' })).status, 200);
+});
 test('server remote upgrade reports download snapshots and installing only once the package is verified', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   let enter, release, percent = 0, verified = false;

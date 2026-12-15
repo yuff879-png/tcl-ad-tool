@@ -56,9 +56,14 @@ function decodeCandidates(block, config) {
           to = TronWeb.address.fromHex('41' + data.slice(32, 72));
           raw = BigInt('0x' + data.slice(72, 136)); asset = 'USDT'; threshold = config.minUsdt;
         } else continue;
-        if (!TronWeb.isAddress(from) || !TronWeb.isAddress(to)) continue;
-        if ((watch.has(from) || watch.has(to)) && raw >= decimalUnits(threshold, 6)) {
-          output.push({ from, to, txid: tx.txID, asset, amount: formatUnits(raw, 6), raw: raw.toString() });
+        if (from === to || !TronWeb.isAddress(from) || !TronWeb.isAddress(to)) continue;
+        // Keep the original endpoints for USDT receipt verification. Either
+        // endpoint may be watched, so one transfer can have two counterparties.
+        const recipients = [];
+        if (config.watchOutgoing && watch.has(from)) recipients.push(to);
+        if (config.watchIncoming && watch.has(to)) recipients.push(from);
+        if (recipients.length && raw >= decimalUnits(threshold, 6)) {
+          output.push({ from, to, recipients, txid: tx.txID, asset, amount: formatUnits(raw, 6), raw: raw.toString() });
         }
       } catch { /* A malformed chain entry cannot stop the rest of the block. */ }
     }
@@ -121,6 +126,11 @@ class Chain {
   async tokenBalance(address = this.config.tokenContract) {
     if (!this.wallet) return null;
     return (await this.tokenCall(address, 'balanceOf', this.wallet)).toString();
+  }
+  async recipientBalance(address) {
+    const value = await this.tokenCall(this.config.tokenContract, 'balanceOf', address);
+    // TronWeb leaves a named uint256 return value inside a one-element array.
+    return Array.isArray(value) && value.length === 1 ? value[0] : value;
   }
   async tokenInfo(address = this.config.tokenContract) {
     const decimals = Number((await this.tokenCall(address, 'decimals')).toString());

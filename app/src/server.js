@@ -17,7 +17,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { backup } = require('node:sqlite');
-const { Store } = require('./store');
+const { Store, sourceHash } = require('./store');
 const { Engine } = require('./engine');
 const { EnergyPolicy } = require('./energy-policy');
 const { DeliveryReporter } = require('./delivery-reporter');
@@ -70,6 +70,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
   let config = fs.existsSync(configPath) ? normalize(JSON.parse(fs.readFileSync(configPath, 'utf8'))) : structuredClone(DEFAULTS);
   if (!fs.existsSync(configPath)) atomicJson(configPath, config);
   const store = new Store(dataDir);
+  store.syncWatchList(effectiveConfig(config));
   const statistics = new StatisticsService(path.join(dataDir, 'records.sqlite'));
   function statisticsInput(params) {
     const input = Object.fromEntries(params);
@@ -115,24 +116,32 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
     operation = true; try { return await fn(); } finally { operation = false; }
   }
   const installRoot = () => path.resolve(dataDir) === path.join(path.resolve(updater.root || ROOT), 'data');
-  const upgrade = installRoot() ? (version, assertCurrent, reportProgress) => exclusive(async () => {
-    function assertReady() {
+  const upgrade = installRoot() ? async (version, assertCurrent, reportProgress, background = false) => {
+    function assertDownload() {
       assertCurrent();
-      if (closing || closed || engine.running || engine.busy || engine.energyRecovery || !['stopped', 'fault'].includes(engine.state))
-        throw new Error('TCL 正在退出或有操作未完成，无法远程升级');
-      if (store.pending().length || store.unresolvedEnergyOrders().length) throw new Error('存在待确认交易，请先完成核查');
+      if (closing || closed || installing || remotePausing || pool.running) throw new Error('TCL 正在退出或有操作未完成，无法远程升级');
+      if (!background && (store.pending().length || store.unresolvedEnergyOrders().length)) throw new Error('存在待确认交易，请先完成核查');
     }
-    assertReady();
-    remoteUpgrading = true;
-    updater.stopAutomaticChecks?.();
+    function assertStopped() {
+      assertDownload();
+      if (engine.running || engine.busy || engine.activeDeliveryId || engine.energyRecovery || !['stopped', 'fault'].includes(engine.state))
+        throw new Error('TCL 任务尚未停止，无法安装更新');
+    }
+    if (operation || remoteUpgrading) throw new Error('本机操作正在进行');
+    if (!background) assertStopped();
+    else assertDownload();
+    remoteUpgrading = true; operation = true;
+    confirmation = null;
     try {
+      updater.stopAutomaticChecks?.();
       const update = await updater.check();
-      assertReady();
+      assertDownload();
       if (!update.available || update.latestVersion !== version) throw new Error('签名更新通道当前未提供所选版本');
+      if (background) engine.log('info', '正在后台下载 TCL ' + version + '，下载校验通过后自动暂停并安装');
       void reportProgress('downloading', 0);
       let interrupted;
       const snapshots = setInterval(() => {
-        try { assertReady(); }
+        try { assertDownload(); }
         catch (error) {
           interrupted = error;
           clearInterval(snapshots);
@@ -148,12 +157,29 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
       try { await updater.prepare(version); }
       catch (error) { throw interrupted || error; }
       finally { clearInterval(snapshots); }
-      await installUpdate(version, assertReady, () => reportProgress('installing'));
+      // The installed client owns the entire handoff. Never interrupt a
+      // campaign for a missing, incomplete or invalid package.
+      const directory = await updater.readyDirectory(version);
+      assertDownload();
+      if (background) {
+        await reportProgress('draining');
+        assertDownload();
+        confirmation = null;
+        engine.installPending = true;
+        engine.log('info', '升级包校验通过，正在暂停并等待当前操作完成。已保存的交易将在新版继续核查');
+        await pause('准备安装已验证的更新，已取消自动恢复', true);
+        await Promise.all([engine.confirmationPass, engine.statisticsPass, engine.watchPreview]);
+      }
+      assertStopped();
+      await reportProgress('installing');
+      assertStopped();
+      await launchUpdate(version, directory, assertStopped);
     } finally {
-      remoteUpgrading = false;
+      operation = false; remoteUpgrading = false;
+      if (!installing) engine.installPending = false;
       if (automaticUpdates && !installing && !closing && !closed) updater.startAutomaticChecks();
     }
-  }) : undefined;
+  } : undefined;
   const runtimeControl = new RuntimeControl(store, () => config, engine, { factory: rentalFactory, instanceId,
     collectDiagnostics: signal => collectDiagnostics({ store, root: ROOT, dataDir }, signal),
     idleReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : remotePausing || operation || pool.running ? '本机操作正在进行' : '',
@@ -212,13 +238,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
     await startPromise?.catch(() => {});
     await stop(() => engine.stopAndWait());
   }
-  async function installUpdate(version, assertCurrent, beforeLaunch) {
-    const directory = await updater.readyDirectory(version);
-    assertCurrent?.();
-    if (beforeLaunch) {
-      await beforeLaunch();
-      assertCurrent();
-    }
+  async function launchUpdate(version, directory, assertCurrent) {
     await updater.launch(directory, dataDir, process.pid, desktop?.pid || 0, assertCurrent);
     installing = true;
     desktop?.onInstalling?.();
@@ -356,7 +376,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
               if (input.confirmed !== true) throw new Error('请确认安装更新');
               if (!installRoot()) throw new Error('测试或自定义数据目录不支持在线安装');
               engine.cancelEnergyRecovery('准备安装更新，已取消自动恢复；更新后保持暂停');
-              return installUpdate(input.version);
+              return launchUpdate(input.version, await updater.readyDirectory(input.version));
             }, true); break;
           }
           case 'POST /api/config': {
@@ -375,6 +395,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
               });
             }
             atomicJson(configPath, next); config = next; confirmation = null; engine.preflightResult = null; engine.wallet = null;
+            engine.registerWatches();
             engine.log('info', '设置已保存；正式启动前会重新预检'); result = publicConfig(config); break;
           }
           case 'POST /api/preflight': result = await exclusive(() => engine.preflight('simulate')); break;
@@ -382,7 +403,8 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
             result = await exclusive(async () => { const checked = await engine.preflight('live');
             engine.checkFunds(checked.resources, checked.token, effectiveConfig(config), checked.amount);
             confirmation = { token: crypto.randomBytes(24).toString('hex'), expires: Date.now() + 120000, checked, config: JSON.stringify(config) };
-            return { confirmationToken: confirmation.token, ...checked, config: publicConfig(config) }; }); break;
+            return { confirmationToken: confirmation.token, ...checked, config: publicConfig(config),
+              watchPending: store.pendingWatch('live', effectiveConfig(config)).length }; }); break;
           }
           case 'POST /api/start': {
             assertIdle();
@@ -462,7 +484,8 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
             res.write('\uFEFF' + ['时间', '模式', '收款地址', '触发币种', '触发金额', '广告合约', '投放数量', '状态', '触发交易', '投放交易', '备注', '地址去重清空时间', '平台订单', '广播路线', '平台服务费 SUN', '计费状态'].map(csvCell).join(',') + '\r\n');
             for (const row of store.db.prepare('SELECT * FROM deliveries ORDER BY created_at DESC').iterate()) {
               const energy = store.energyOrder(row.id);
-              const values = [row.created_at, row.mode, row.address, row.source_asset, row.source_amount, row.token, row.amount, row.status, row.source_tx, row.txid, row.detail, row.dedupe_cleared_at, energy?.order_id, energy?.route, energy?.submitted ? energy.customer_fee_sun ?? '待核对' : '0', energy?.billing_status];
+              const intake = row.source_asset === 'WATCH';
+              const values = [row.created_at, row.mode, row.address, intake ? '监听入库' : row.source_asset, intake ? '' : row.source_amount, row.token, row.amount, row.status, intake ? '' : sourceHash(row.source_tx), row.txid, row.detail, row.dedupe_cleared_at, energy?.order_id, energy?.route, energy?.submitted ? energy.customer_fee_sun ?? '待核对' : '0', energy?.billing_status];
               if (!res.write(values.map(csvCell).join(',') + '\r\n')) await new Promise(resolve => { res.once('drain', resolve); res.once('close', resolve); });
               if (res.destroyed) break;
             }

@@ -18,6 +18,12 @@ const balanceWaitKey = id => 'delivery-energy-balance-wait:' + id;
 const energyContextKey = id => 'delivery-energy-submit-context:' + id;
 const sameTxid = (left, right) => typeof left === 'string' && /^[a-f\d]{64}$/i.test(left)
   && typeof right === 'string' && left.toLowerCase() === right.toLowerCase();
+async function hasNoAdTokens(chain, address) {
+  const raw = await chain.recipientBalance(address);
+  if (!(typeof raw === 'bigint' && raw >= 0n) && !(Number.isSafeInteger(raw) && raw >= 0)
+    && !(typeof raw === 'string' && /^\d+$/.test(raw))) throw new Error('广告代币余额无效');
+  return BigInt(raw) === 0n;
+}
 
 class Engine {
   constructor(store, getConfig, factory, timing = {}) {
@@ -30,6 +36,7 @@ class Engine {
     this.lastError = ''; this.loopPromise = null; this.waiters = new Set(); this.lastResourceAt = 0;
     this.failure = null; this.confirmationTimer = null; this.confirmationPass = null;
     this.confirmationOffset = 0; this.confirmationErrors = 0; this.reconciling = false; this.closed = false;
+    this.installPending = false;
     this.statisticsTimer = null; this.statisticsPass = null;
     this.timing = { executionWaitMs: 15000, receiptPollMs: 3000, retryDelayMs: 3000, gatewayRetryMs: 1000, gatewayJitterMs: 250, ...timing };
     this.activeDeliveryId = null; this.confirmingIds = new Set(); this.outcomes = new Map();
@@ -277,7 +284,7 @@ class Engine {
   async close() {
     this.closed = true; clearInterval(this.confirmationTimer); this.confirmationTimer = null;
     clearInterval(this.statisticsTimer); this.statisticsTimer = null;
-    await this.stopAndWait(); await this.confirmationPass; await this.statisticsPass;
+    await this.stopAndWait(); await this.confirmationPass; await this.statisticsPass; await this.watchPreview;
   }
   fail(error) {
     this.manualBatches.cancelPreview();
@@ -307,7 +314,7 @@ class Engine {
   }
   backfillStatistics() {
     if (this.statisticsPass) return this.statisticsPass;
-    const idle = () => !this.closed && !this.busy && !this.running && !this.reconciling
+    const idle = () => !this.closed && !this.installPending && !this.busy && !this.running && !this.reconciling
       && !['starting', 'running', 'stopping'].includes(this.state);
     if (!idle()) return Promise.resolve();
     this.statisticsPass = (async () => {
@@ -331,7 +338,7 @@ class Engine {
   }
   confirmExecuted() {
     if (this.confirmationPass) return this.confirmationPass;
-    if (this.closed || this.reconciling || this.state === 'starting') return Promise.resolve();
+    if (this.closed || this.installPending || this.reconciling || this.state === 'starting') return Promise.resolve();
     this.confirmationPass = (async () => {
       await this.syncEnergyOrders();
       const rows = this.store.pending().filter(row => row.id !== this.activeDeliveryId && !this.store.requiresAllAttemptReview(row));
@@ -342,6 +349,7 @@ class Engine {
       const batch = rows.slice(start).concat(rows.slice(0, start)).slice(0, 5);
       this.confirmationOffset = start + batch.length;
       for (const row of batch) {
+        if (this.closed || this.installPending) break;
         if (row.id === this.activeDeliveryId) continue;
         this.confirmingIds.add(row.id);
         const config = this.getConfig();
@@ -382,22 +390,116 @@ class Engine {
     this.log('warn', `${mode === 'live' ? '正式' : '模拟'}监听起点已设为 ${height}，跳过离线期间区块；已入队记录仍保留`);
     return height;
   }
+  excludedRecipient(address, source) {
+    return this.config.blacklist.includes(address) || address === walletAddress(this.config)
+      || address === this.preflightResult?.token?.issuer || this.pool?.ownAddress(address)
+      || this.store.hasRecipient(this.mode, address, source, this.config);
+  }
+  registerWatches() {
+    const saved = this.getConfig(), config = effectiveConfig(saved);
+    const added = this.store.syncWatchList(config);
+    if (!added.length) return;
+    // Saving while paused may only read balances. Never put a send into a
+    // paused queue. Unfinished checks and zero balances are rechecked at start.
+    const run = this.runId;
+    const current = () => !this.closed && !this.busy && this.runId === run && this.getConfig() === saved;
+    this.watchPreview = Promise.resolve(this.watchPreview).then(async () => {
+      if (!current()) return;
+      const chain = this.getChain(config, 'watch');
+      let empty = 0, funded = 0, failed = 0;
+      for (const address of added) {
+        if (!current()) return;
+        if (config.blacklist.includes(address) || address === walletAddress(config) || this.pool?.ownAddress(address)) continue;
+        let zero;
+        try { zero = await hasNoAdTokens(chain, address); }
+        catch (error) {
+          failed++;
+          if (isRateLimitError(error)) break;
+          continue;
+        }
+        if (!current()) return;
+        if (zero) empty++;
+        else { this.store.skipFundedWatch(config, address); funded++; }
+      }
+      if (current()) this.log(failed ? 'warn' : 'info', `监听入库：已有广告代币跳过 ${funded} 个，零余额 ${empty} 个。启动后复核零余额和未查完的地址`);
+    }).catch(error => {
+      if (current()) this.log('warn', `监听入库检查未完成，启动后重试：${error.message}`);
+    });
+  }
+  async watchIntakeLoop() {
+    const { mode, config, store } = this;
+    let pending = store.pendingWatch(mode, config);
+    if (!pending.length) return;
+    const chain = this.getChain(config, 'watch');
+    // Admit at most one waiting first delivery. A small run limit or a slow
+    // sender must not consume the rest of an imported list on the next restart.
+    const queued = store.db.prepare(`SELECT COUNT(*) n, COUNT(CASE WHEN source_asset='WATCH' THEN 1 END) intake
+      FROM deliveries d LEFT JOIN manual_batches b ON b.id=d.manual_batch_id
+      WHERE d.mode=? AND d.asset_type=? AND d.token=? AND d.status='queued' AND COALESCE(b.paused,0)=0`);
+    const full = () => {
+      const row = queued.get(mode, config.assetType, config.tokenContract);
+      if (row.intake || row.n >= config.maxQueue) return true;
+      if (!config.maxPerRun) return false;
+      const reserved = mode === 'live' ? this.ordinaryReservedSlots(store.pending()) : 0;
+      return this.metrics.sent + this.metrics.simulated + row.n + reserved + Number(Boolean(this.activeDeliveryId)) >= config.maxPerRun;
+    };
+    let errors = 0;
+    while (this.running && pending.length) {
+      const retry = [];
+      for (const address of pending) {
+        while (this.running && full()) await this.wait(1000);
+        if (!this.running) return;
+        if (this.excludedRecipient(address, 'watch:' + address)) {
+          store.finishWatch(mode, config, address, false);
+          this.metrics.skipped++;
+          continue;
+        }
+        let empty;
+        try { empty = await hasNoAdTokens(chain, address); }
+        catch (error) {
+          if (!this.running) return;
+          retry.push(address);
+          if (++errors <= 3 || errors % 50 === 0) this.log('warn', `监听入库查余额失败，保留后重试：${address} · ${error.message}`);
+          if (isRateLimitError(error)) await this.waitForCapacity(error);
+          continue;
+        }
+        if (!this.running) return;
+        if (empty && full()) { retry.push(address); continue; }
+        const offered = store.finishWatch(mode, config, address, empty);
+        if (offered) {
+          this.metrics.matched++; this.log('info', `新增监听地址 ${address} 广告代币余额为零，已加入${mode === 'live' ? '投放' : '模拟'}队列`);
+          this.queueWaiter?.();
+        } else {
+          this.metrics.skipped++;
+          if (!empty) this.log('info', `新增监听地址 ${address} 已持有广告代币，跳过首次投放`);
+        }
+      }
+      pending = retry;
+      if (this.running && pending.length) await this.wait(30000);
+    }
+  }
   async scanOne(height) {
     const block = await this.chain.block(height);
     const found = decodeCandidates(block, this.config);
-    const candidates = [];
+    const candidates = [], seen = new Set();
     for (const item of found) {
       if (!this.running) return false;
-      if (this.config.blacklist.includes(item.to) || item.to === walletAddress(this.config) || item.to === this.preflightResult?.token?.issuer
-        || this.pool?.ownAddress(item.to) || this.store.hasRecipient(this.mode, item.to, item.txid, this.config)) { this.metrics.skipped++; continue; }
+      const targets = item.recipients.filter(address => !seen.has(address) && !this.excludedRecipient(address, item.txid));
+      this.metrics.skipped += item.recipients.length - targets.length;
+      if (!targets.length) continue;
       if (item.asset === 'USDT' && !await this.chain.verifyTrigger(item)) { this.metrics.skipped++; continue; }
-      candidates.push(item);
+      // Both addresses can be watched. Keep one real tx hash for dedupe over
+      // later rescans, and a second key only for the other side of this match.
+      for (const [index, to] of targets.entries()) {
+        seen.add(to);
+        candidates.push({ to, txid: index ? item.txid + ':in' : item.txid, asset: item.asset, amount: item.amount });
+      }
     }
     if (!this.running) return false;
     if (this.config.assetType === 'TRC10') {
       const cutoff = new Date(Date.now() - this.config.queueTtlMinutes * 60000).toISOString();
-      this.store.db.prepare("UPDATE deliveries SET status='skipped_restart',dedupe_cleared_at=?,updated_at=?,detail='等待资源超过有效期，已略过' WHERE asset_type='TRC10' AND source_kind='scan' AND status='queued' AND created_at<? AND txid IS NULL").run(new Date().toISOString(), new Date().toISOString(), cutoff);
-      const queued = this.store.db.prepare("SELECT COUNT(*) n FROM deliveries WHERE asset_type='TRC10' AND source_kind='scan' AND status='queued'").get().n;
+      this.store.db.prepare("UPDATE deliveries SET status='skipped_restart',dedupe_cleared_at=?,updated_at=?,detail='等待资源超过有效期，已略过' WHERE mode=? AND token=? AND asset_type='TRC10' AND source_kind='scan' AND status='queued' AND created_at<? AND txid IS NULL").run(new Date().toISOString(), new Date().toISOString(), this.mode, this.config.tokenContract, cutoff);
+      const queued = this.store.queueSummary(this.mode, this.config).scan;
       if (queued + candidates.length > this.config.maxQueue) { this.resourceWait = '等待队列已满，保留当前区块进度'; return false; }
     }
     if (this.config.assetType === 'TRC20' && this.energyPolicy?.linked()) {
@@ -517,13 +619,15 @@ class Engine {
         && this.dispatch.matches(row, order, { context });
     });
   }
-  ordinarySlotsExhausted(pending) {
-    if (!this.config.maxPerRun) return false;
+  ordinaryReservedSlots(pending) {
     // Reserve a slot for every positively accepted ordinary transaction until
     // the local receipt has settled, including one accepted before a restart.
-    const reserved = pending.filter(row => this.outcomes.get(row.id) !== true
+    return pending.filter(row => this.outcomes.get(row.id) !== true
       && sameTxid(this.store.getMeta(energyContextKey(row.id))?.ordinaryAcceptance?.txid, row.txid)).length;
-    return this.metrics.sent + this.metrics.simulated + reserved >= this.config.maxPerRun;
+  }
+  ordinarySlotsExhausted(pending) {
+    if (!this.config.maxPerRun) return false;
+    return this.metrics.sent + this.metrics.simulated + this.ordinaryReservedSlots(pending) >= this.config.maxPerRun;
   }
   async sendNext() {
     if (!this.running) return false;
@@ -547,7 +651,7 @@ class Engine {
     }
     if (this.config.assetType === 'TRC10') {
       const cutoff = new Date(Date.now() - this.config.queueTtlMinutes * 60000).toISOString();
-      this.store.db.prepare("UPDATE deliveries SET status='skipped_restart',dedupe_cleared_at=?,detail='超过等待有效期' WHERE mode=? AND asset_type='TRC10' AND source_kind='scan' AND status='queued' AND created_at<? AND txid IS NULL").run(new Date().toISOString(), this.mode, cutoff);
+      this.store.db.prepare("UPDATE deliveries SET status='skipped_restart',dedupe_cleared_at=?,detail='超过等待有效期' WHERE mode=? AND token=? AND asset_type='TRC10' AND source_kind='scan' AND status='queued' AND created_at<? AND txid IS NULL").run(new Date().toISOString(), this.mode, this.config.tokenContract, cutoff);
     }
     const dispatch = this.mode === 'live' && this.config.assetType === 'TRC20';
     const queued = this.store.next(this.mode, this.config, dispatch ? { ...this.dispatch.selection(energyMode), onlyWaiting } : null);
@@ -560,6 +664,10 @@ class Engine {
         this.resourceWait = '余额等待任务的原钱包、配置或无感模式已变化，请恢复原设置后继续'; return false;
       }
     } catch (error) { if (!error.policyWait) throw error; this.resourceWait = error.message; return false; }
+    if (!row.txid && row.source_asset === 'WATCH' && row.source_kind === 'scan' && !this.config.watchedAddresses.includes(row.address)) {
+      this.store.update(row.id, 'skipped', { detail: '地址已移出监听名单，取消首次投放' });
+      this.metrics.skipped++; return true;
+    }
     if (this.config.blacklist.includes(row.address) || row.address === walletAddress(this.config) || this.pool?.ownAddress(row.address)) {
       if (row.txid) this.store.deferRetry(row, Date.now() + 60000);
       else this.store.update(row.id, 'skipped', { detail: '收款地址在黑名单中或是投放钱包本身' });
@@ -814,6 +922,7 @@ class Engine {
     const orders = this.store.unresolvedEnergyOrders().filter(saved => saved.delivery_id !== this.activeDeliveryId
       && saved.platform_origin === config.platformUrl && saved.device_id === config.platformDeviceId);
     for (const saved of orders.slice(0, 5)) {
+      if (this.closed || this.installPending) break;
       if (saved.delivery_id === this.activeDeliveryId) continue;
       try {
         const client = this.energyPolicy.client();
@@ -1019,9 +1128,9 @@ class Engine {
   }
   async loop() {
     const guard = promise => promise.catch(error => this.fail(error));
-    // Await both workers even after an error: an already-broadcast send must finish
+    // Await all workers even after an error: an already-broadcast send must finish
     // reconciliation before the app can unlock settings or close its database.
-    await Promise.all([guard(this.scanLoop()), guard(this.sendLoop())]);
+    await Promise.all([guard(this.scanLoop()), guard(this.sendLoop()), guard(this.watchIntakeLoop())]);
     this.manualBatches.holdUnsent();
     if (!this.closed) await this.confirmExecuted();
     if (this.failure) { this.state = 'fault'; this.lastError = redact(this.failure.message || String(this.failure), this.config); }
