@@ -5,20 +5,20 @@
 ## 1. 冻结源码与验证
 
 - 确认 `app/package.json`、`app/package-lock.json` 根及根包、`app/src/desktop/package.json` 为 `1.3.13`。
-- 完成客户端、平台协议与真实 PostgreSQL 的相关验证，确认 Energy Desk `1.1.12` 已准备就绪。
+- 完成客户端、平台协议与真实 PostgreSQL 的相关验证，确认能量平台 `1.1.12` 已准备就绪。
 - 在 `app` 目录使用 `runtime/node.exe --disable-warning=ExperimentalWarning --test --test-timeout=60000 test/*.test.js` 完整测试，将 UTF-8 输出存为 `verification/balance-all-tests.txt`。冻结后不再修改受测源码。
 - 执行原运行环境检查和 JavaScript 语法检查。没有测试失败、取消、跳过或 TODO 才继续。
-- 后续 Node 验证器内部使用 `python` 解压；在本次 PowerShell 会话将真实 Python 目录前置 PATH。不要依赖 WindowsApps 的别名。当前已发现路径为 `C:\Users\AX\AppData\Local\Python\pythoncore-3.14-64`。
+- 后续 Node 验证器内部使用 `python` 解压；在本次 PowerShell 会话将真实 Python 目录前置 PATH。不要依赖 WindowsApps 的别名。
 
 ## 2. 干净候选与签名
 
 在 `tcl_ad_tool` 目录执行以下命令；若目标已存在，先调查原因，不自动覆盖既有候选：
 
 ```powershell
-& 'C:\Users\AX\AppData\Local\Python\pythoncore-3.14-64\python.exe' -X utf8 build_delivery.py --destination 'delivery-candidate/1.3.13/TCL广告投放工具' --clean --launcher-from 'delivery-candidate/1.3.12/TCL广告投放工具'
-& 'C:\Users\AX\AppData\Local\Python\pythoncore-3.14-64\python.exe' -X utf8 verify_package_1313.py
+python -X utf8 build_delivery.py --destination 'delivery-candidate/1.3.13/TCL广告投放工具' --clean --launcher-from 'delivery-candidate/1.3.12/TCL广告投放工具'
+python -X utf8 verify_package_1313.py
 & './app/runtime/node.exe' prepare_release.js
-& 'C:\Users\AX\AppData\Local\Python\pythoncore-3.14-64\python.exe' -X utf8 verify_package_1313.py
+python -X utf8 verify_package_1313.py
 & './app/runtime/node.exe' --disable-warning=ExperimentalWarning verification/verify-balance-update-1313.js
 ```
 

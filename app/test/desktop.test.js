@@ -40,7 +40,7 @@ test('desktop renderer is isolated and only expected local and external links ar
     assert.equal(localUrl(url, 'http://127.0.0.1:1234'), false);
     assert.equal(externalUrl(url), false);
   }
-  assert.ok(externalUrl('https://t.me/tangyuan0936'));
+  assert.equal(externalUrl('https://t.me/example'), false);
   assert.ok(externalUrl('https://tronscan.org/#/transaction/test'));
   assert.ok(externalUrl('https://github.com/yuff879-png/tcl-ad-tool/releases'));
   assert.equal(externalUrl('https://github.com/yuff879-png/tcl-ad-tool-fake'), false);

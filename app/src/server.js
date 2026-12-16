@@ -309,9 +309,12 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
               const code = String(input.code || '').trim();
               if (!code || code.length > 200) throw new Error('请填写平台一次性绑定码');
               const data = { code, wallet_address: wallet, device_name: 'TCL Ad', client_version: VERSION };
+              // Only the local operator can set the expected signing domain.
+              const label = process.env.TCL_BINDING_LABEL ?? 'TCL';
+              if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(label) || label !== label.trim()) throw new Error('本机设置的平台标识无效');
               const client = rentalFactory(origin, '');
               const challenge = await client.challenge(data);
-              if (typeof challenge.message !== 'string' || !challenge.message.startsWith('Energy Desk device binding\n') || !challenge.message.includes(wallet) || challenge.message.length > 4096) throw new Error('平台绑定证明格式无效');
+              if (typeof challenge.message !== 'string' || !challenge.message.startsWith(label + ' device binding\n') || !challenge.message.includes(wallet) || challenge.message.length > 4096) throw new Error('平台绑定证明格式无效');
               const signature = await engine.getChain(config).signBindingChallenge(challenge.message);
               const paired = await client.pair({ ...data, signature });
               if (typeof paired.device_token !== 'string' || !paired.device_token || !paired.device_id) throw new Error('平台未返回设备凭据');

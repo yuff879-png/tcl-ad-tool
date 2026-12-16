@@ -74,7 +74,7 @@ for file in sources():
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(file, target)
 write(scan / "source-manifest.json", before)
-command = [r"C:\Users\AX\.codex\tools\gitleaks-8.30.1\gitleaks.exe", "dir", str(scan / "source"), "--redact=100", "--no-banner", "--no-color", "--ignore-gitleaks-allow", "--gitleaks-ignore-path", str(scan / "source"), "--report-format", "json", "--report-path", str(scan / "gitleaks-redacted.json"), "--timeout", "180"]
+command = [str(Path.home() / '.codex/tools/gitleaks-8.30.1/gitleaks.exe'), "dir", str(scan / "source"), "--redact=100", "--no-banner", "--no-color", "--ignore-gitleaks-allow", "--gitleaks-ignore-path", str(scan / "source"), "--report-format", "json", "--report-path", str(scan / "gitleaks-redacted.json"), "--timeout", "180"]
 result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=200)
 (scan / "gitleaks-redacted.log").write_text(result.stdout + result.stderr, encoding="utf-8")
 findings = json.loads((scan / "gitleaks-redacted.json").read_text("utf-8"))

@@ -278,7 +278,7 @@ test('statistics default to the current configured token and Beijing time, and f
   const all = await (await request('/api/statistics?token=&period=all')).json(); assert.equal(all.totals.count, 2);
   const explicit = await (await request('/api/statistics?token=' + address(9) + '&period=all&timeZone=UTC')).json();
   assert.equal(explicit.totals.count, 1); assert.equal(explicit.range.timeZone, 'UTC');
-  assert.equal((await request('/api/statistics?timeZone=Asia%2FYangon')).status, 400);
+  assert.equal((await request('/api/statistics?timeZone=Europe%2FParis')).status, 400);
 });
 test('an unconfigured current token never silently mixes historical tokens', async t => {
   const { app, request } = await appFixture(t);

@@ -388,12 +388,22 @@ test('server mode ACK ignores submitted platform orders but retains local send a
 test('platform binding token is redacted and cannot change via ordinary configuration API', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tcl-energy-api-')); atomicJson(path.join(directory, 'config.json'), config());
   let disconnects = 0; const p = policyValue({ desired_mode: 'local', effective_mode: 'local' });
-  const client = { challenge: async input => ({ message: 'Energy Desk device binding\n' + input.wallet_address }), pair: async () => ({ device_token: 'secret-device-token', device_id: 'device-1' }), policy: async () => p, ack: async () => p, disconnect: async () => { disconnects++; return { disconnected: true }; } };
+  const previousLabel = process.env.TCL_BINDING_LABEL;
+  t.after(() => {
+    if (previousLabel === undefined) delete process.env.TCL_BINDING_LABEL;
+    else process.env.TCL_BINDING_LABEL = previousLabel;
+  });
+  process.env.TCL_BINDING_LABEL = 'Test Platform';
+  let header = 'TCL device binding';
+  const client = { challenge: async input => ({ message: header + '\n' + input.wallet_address }), pair: async () => ({ device_token: 'secret-device-token', device_id: 'device-1' }), policy: async () => p, ack: async () => p, disconnect: async () => { disconnects++; return { disconnected: true }; } };
   const app = await createApp({ dataDir: directory, automaticUpdates: false, rentalFactory: () => client, chainFactory: c => { const chain = new FakeChain(c); chain.signBindingChallenge = async () => 'proof'; return chain; } });
   t.after(async () => { await app.close(); fs.rmSync(directory, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${app.port}`;
   const request = async (route, input) => fetch(base + '/api/' + route, { method: input ? 'POST' : 'GET', headers: { Cookie: 'tcl_session=' + app.token, Origin: base, 'X-TCL-Request': '1', 'Content-Type': 'application/json' }, ...(input ? { body: JSON.stringify(input) } : {}) });
   assert.equal((await request('config', { energyTransport: 'local' })).status, 400);
+  assert.equal((await request('energy/pair', { platformUrl: 'https://energy.example', code: 'once' })).status, 400);
+  assert.equal(app.energyPolicy.linked(), false);
+  header = 'Test Platform device binding';
   assert.equal((await request('energy/pair', { platformUrl: 'https://energy.example', code: 'once' })).status, 200);
   assert.ok(!(await (await request('state')).text()).includes('secret-device-token')); assert.equal(app.engine.running, false);
   assert.equal((await request('config', { privateKey: '2'.padStart(64, '0') })).status, 400);

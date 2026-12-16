@@ -35,7 +35,7 @@ test('default calendar range is 15 inclusive days in a fixed timezone, with vali
   assert.equal(o.timeZone, 'Asia/Shanghai'); assert.equal(o.pageSize, 15);
   assert.equal(statisticsOptions({}, Date.parse('2026-11-12T16:00:00Z')).end, '2026-11-13');
   assert.equal(statisticsOptions({ timeZone: 'UTC' }, Date.parse('2026-11-12T16:00:00Z')).end, '2026-11-12');
-  assert.throws(() => statisticsOptions({ timeZone: 'Asia/Yangon' }, NOW), /时区无效/);
+  assert.throws(() => statisticsOptions({ timeZone: 'Europe/Paris' }, NOW), /时区无效/);
   for (const input of [{ period: 'custom', start: '2026-02-30', end: '2026-03-01' }, { period: 'custom', start: '2026-11-13', end: '2026-11-12' }, { period: 'other' }, { timeZone: 'invalid' }, { page: '1.5' }]) assert.throws(() => statisticsOptions(input, NOW));
   assert.equal(statisticsOptions({ period: 'custom', start: '2024-02-29', end: '2024-03-01' }, NOW).start, '2024-02-29');
 });

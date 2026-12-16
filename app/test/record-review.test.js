@@ -162,6 +162,9 @@ test('background and batch single-hash checks cannot settle a manually reviewed 
   assert.equal(resolved.body.status, 'confirmed'); assert.equal(app.store.requiresAllAttemptReview(app.store.get(row.id)), false);
 });
 test('first pairing allows ordinary pending records but mode acknowledgement remains unready', async t => {
+  const previousLabel = process.env.TCL_BINDING_LABEL;
+  delete process.env.TCL_BINDING_LABEL;
+  t.after(() => { if (previousLabel !== undefined) process.env.TCL_BINDING_LABEL = previousLabel; });
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tcl-review-pair-')), c = config();
   atomicJson(path.join(directory, 'config.json'), c);
   const acks = [], p = { device_id: 'device-1', wallet_address: address(1), revision: 1, desired_mode: 'seamless', effective_mode: 'local', transition_state: 'pending',
@@ -169,7 +172,7 @@ test('first pairing allows ordinary pending records but mode acknowledgement rem
     trx_stop_sun: 15000000, trx_resume_sun: 20000000, auto_resume: true, low_trx_latched: false, enabled: true };
   const chain = new FakeChain(c); chain.signBindingChallenge = async () => 'proof'; chain.receipt = async () => ({});
   let challenges = 0;
-  const client = { challenge: async input => { challenges++; return { message: 'Energy Desk device binding\n' + input.wallet_address }; },
+  const client = { challenge: async input => { challenges++; return { message: 'TCL device binding\n' + input.wallet_address }; },
     pair: async () => ({ device_token: 'test-device-token', device_id: 'device-1' }), policy: async () => p,
     ack: async input => { acks.push(input); return p; } };
   const app = await createApp({ dataDir: directory, automaticUpdates: false, rentalFactory: () => client, chainFactory: () => chain });

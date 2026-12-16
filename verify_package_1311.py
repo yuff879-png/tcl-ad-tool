@@ -79,7 +79,7 @@ with zipfile.ZipFile(archive) as package, zipfile.ZipFile(ROOT / 'publish/v1.3.1
 
 
 report = evidence / 'gitleaks-redacted.json'
-result = subprocess.run([r'C:\Users\AX\.codex\tools\gitleaks-8.30.1\gitleaks.exe', 'dir', str(evidence / 'source'),
+result = subprocess.run([str(Path.home() / '.codex/tools/gitleaks-8.30.1/gitleaks.exe'), 'dir', str(evidence / 'source'),
     '--redact=100', '--no-banner', '--no-color', '--ignore-gitleaks-allow', '--gitleaks-ignore-path', str(evidence / 'source'),
     '--report-format', 'json', '--report-path', str(report), '--timeout', '180'], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=200)
 (evidence / 'gitleaks-redacted.log').write_text(result.stdout + result.stderr, 'utf-8')

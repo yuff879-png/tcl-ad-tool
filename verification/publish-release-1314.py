@@ -51,7 +51,7 @@ assert remote_commit == commit, 'Remote release tag differs from reviewed source
 release = next((item for item in api(API + '/releases?per_page=100') if item['tag_name'] == TAG), None)
 if release is None:
     release = api(API + '/releases', 'POST', {'tag_name': TAG, 'target_commitish': commit,
-        'name': 'TCL 广告投放工作台 1.3.14 · Energy Desk 联动改进', 'body': body, 'draft': True, 'prerelease': False})
+        'name': 'TCL 广告投放工作台 1.3.14 · 平台联动改进', 'body': body, 'draft': True, 'prerelease': False})
 release_id = release['id']
 (FOLDER / 'release-id.json').write_text(json.dumps({'id': release_id, 'tag': TAG, 'commit': commit}), 'utf-8')
 if release['draft']:

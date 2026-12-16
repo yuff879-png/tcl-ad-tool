@@ -9,7 +9,7 @@ function externalUrl(value) {
   try {
     const url = new URL(value);
     if (url.protocol !== 'https:' || url.username || url.password) return false;
-    return url.hostname === 't.me' || url.hostname === 'tronscan.org' || url.hostname === 'www.tronscan.org'
+    return url.hostname === 'tronscan.org' || url.hostname === 'www.tronscan.org'
       || (url.hostname === 'github.com' && /^\/yuff879-png\/tcl-ad-tool(?:\/|$)/.test(url.pathname));
   } catch { return false; }
 }
