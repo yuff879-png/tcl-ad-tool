@@ -17,6 +17,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { backup } = require('node:sqlite');
+const { TronWeb } = require('tronweb');
 const { Store, sourceHash } = require('./store');
 const { Engine } = require('./engine');
 const { EnergyPolicy } = require('./energy-policy');
@@ -69,6 +70,10 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
   // A corrupt config is a startup error; never overwrite it with defaults.
   let config = fs.existsSync(configPath) ? normalize(JSON.parse(fs.readFileSync(configPath, 'utf8'))) : structuredClone(DEFAULTS);
   if (!fs.existsSync(configPath)) atomicJson(configPath, config);
+  // Editor sessions are process-local. Keep their version out of config.json
+  // and the device heartbeat, which never uploads the watch list.
+  let watchRevision = 0;
+  const editorConfig = () => ({ ...publicConfig(config), watchRevision });
   const store = new Store(dataDir);
   store.syncWatchList(effectiveConfig(config));
   const statistics = new StatisticsService(path.join(dataDir, 'records.sqlite'));
@@ -184,6 +189,33 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
     collectDiagnostics: signal => collectDiagnostics({ store, root: ROOT, dataDir }, signal),
     idleReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : remotePausing || operation || pool.running ? '本机操作正在进行' : '',
     pauseReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : remotePausing || operation ? '本机操作正在进行' : '',
+    addWatch: (address, assertCurrent) => {
+      assertCurrent();
+      if (!['stopped', 'running', 'energy_wait'].includes(engine.state) || remoteUpgrading) throw new Error('请等待 TCL 状态稳定后重试');
+      if (!TronWeb.isAddress(address)) throw new Error('监听地址校验码无效');
+      if (address === walletAddress(config) || pool.ownAddress(address)) throw new Error('不能添加本机自有钱包');
+      if (config.blacklist.includes(address)) throw new Error('该地址在 TCL 黑名单中');
+      if (config.watchedAddresses.includes(address)) return '该地址已在监听名单中，无需重复添加';
+      if (config.watchedAddresses.length >= 10000) throw new Error('监听名单已达到 10000 个地址上限');
+      let next;
+      try { next = validate(normalize({ watchedAddresses: [...config.watchedAddresses, address] }, config)); }
+      catch { throw new Error('本机配置校验失败，请在 TCL 检查后重试'); }
+      const apply = engine.prepareWatchAppend(next);
+      assertCurrent();
+      try { atomicJson(configPath, next); }
+      catch { throw new Error('TCL 保存监听名单失败，请检查本机存储和写入权限'); }
+      config = next; watchRevision++;
+      confirmation = null; engine.manualRetry.cancel(); engine.manualBatches.cancelPreview();
+      if (engine.state === 'stopped') engine.preflightResult = null;
+      try { apply(); }
+      catch (error) {
+        engine.log('warn', '监听地址已保存，更新当前任务失败：' + error.message);
+        throw new Error('地址已保存，当前任务未确认同步，请在 TCL 核对并重启软件');
+      }
+      engine.log('info', '已从客户平台添加监听地址 ' + address);
+      return engine.state === 'running' ? '已加入当前监听名单，按现有规则处理'
+        : engine.state === 'energy_wait' ? '已保存监听地址，等待原任务恢复' : '已保存监听地址，任务保持停止';
+    },
     startLive: assertCurrent => exclusive(async () => {
       assertCurrent();
       if (store.pending().length || store.unresolvedEnergyOrders().length) throw new Error('存在待确认交易，请先完成核查');
@@ -347,7 +379,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
               engine.log('info', '已安全恢复独立本地模式；后续需手动启动'); return energyPolicy.snapshot();
             }); break;
           }
-          case 'GET /api/state': result = { ...engine.snapshot(), config: publicConfig(config), migration: store.getMeta('migration'), lastAddressReset: store.getMeta('lastAddressReset'), version: VERSION, uiConnection: presence?.snapshot(), update: updater.snapshot() }; break;
+          case 'GET /api/state': result = { ...engine.snapshot(), config: editorConfig(), migration: store.getMeta('migration'), lastAddressReset: store.getMeta('lastAddressReset'), version: VERSION, uiConnection: presence?.snapshot(), update: updater.snapshot() }; break;
           case 'GET /api/logs': result = store.logs(Math.max(0, Number(url.searchParams.get('after')) || 0)); break;
           case 'GET /api/pool': result = { ...pool.snapshot(), wallets: pool.wallets(Object.fromEntries(url.searchParams)), batches: pool.batches() }; break;
           case 'POST /api/pool/unlock': result = await exclusive(() => pool.unlock(input.password, input.initialize === true)); break;
@@ -384,7 +416,15 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
           }
           case 'POST /api/config': {
             if (['energyTransport', 'platformUrl', 'platformToken', 'platformDeviceId', 'platformWallet'].some(k => Object.hasOwn(input, k)) || input.clearSecrets?.includes('platformToken')) throw new Error('请使用平台连接面板绑定或安全断开');
-            assertIdle(true); const next = validate(normalize(input, config)); engine.manualRetry.cancel(); engine.manualBatches.cancelPreview();
+            assertIdle(true);
+            const next = normalize(input, config);
+            if (Object.hasOwn(input, 'watchedAddresses') && input.watchRevision !== watchRevision) {
+              const submitted = new Set(next.watchedAddresses);
+              if (input.watchRevision !== undefined || config.watchedAddresses.some(address => !submitted.has(address))) {
+                return send(res, 409, { error: '监听名单已更新，请核对最新名单后重新保存，未覆盖原有地址' });
+              }
+            }
+            validate(next); engine.manualRetry.cancel(); engine.manualBatches.cancelPreview();
             engine.cancelEnergyRecovery('设置已修改，已取消自动恢复；请重新预检并手动启动');
             if (next.assetType !== config.assetType || effectiveConfig(next).tokenContract !== effectiveConfig(config).tokenContract) {
               // Changing campaigns never turns an old unknown broadcast into a
@@ -397,9 +437,11 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
                 }
               });
             }
-            atomicJson(configPath, next); config = next; confirmation = null; engine.preflightResult = null; engine.wallet = null;
+            atomicJson(configPath, next);
+            if (JSON.stringify(config.watchedAddresses) !== JSON.stringify(next.watchedAddresses)) watchRevision++;
+            config = next; confirmation = null; engine.preflightResult = null; engine.wallet = null;
             engine.registerWatches();
-            engine.log('info', '设置已保存；正式启动前会重新预检'); result = publicConfig(config); break;
+            engine.log('info', '设置已保存；正式启动前会重新预检'); result = editorConfig(); break;
           }
           case 'POST /api/preflight': result = await exclusive(() => engine.preflight('simulate')); break;
           case 'POST /api/prepare': {

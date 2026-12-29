@@ -29,6 +29,8 @@ test('new settings default to unlimited, latest block and skipping unsent work',
   assert.equal(DEFAULTS.maxPerRun, 0);
   validate(config({ maxPerRun: 0 })); validate(config({ maxPerRun: 1 }));
   for (const maxPerRun of [-1, 1.5, 100001, Infinity]) assert.throws(() => validate(config({ maxPerRun })));
+  validate(config({ maxCatchUpBlocks: 100000 }));
+  for (const maxCatchUpBlocks of [0, 1.5, 100001, Infinity]) assert.throws(() => validate(config({ maxCatchUpBlocks })));
   for (const extra of [{ restartScanMode: 'bad' }, { unfinishedPolicy: 'bad' }]) assert.throws(() => validate(config(extra)));
 });
 

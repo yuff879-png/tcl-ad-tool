@@ -93,7 +93,7 @@ function validate(c, mode = 'save') {
     catch { errors.push(`${key} 金额格式或精度不正确`); }
   }
   if (Number(c.feeLimitTrx) > 15000) errors.push('单笔能量费上限不能超过 15000 TRX');
-  for (const [key, min, max] of [['minEnergy', 0, 1e10], ['pollSeconds', 2, 60], ['sendIntervalSeconds', 1, 3600], ['maxPerRun', 0, 100000], ['maxCatchUpBlocks', 1, 10000]]) {
+  for (const [key, min, max] of [['minEnergy', 0, 1e10], ['pollSeconds', 2, 60], ['sendIntervalSeconds', 1, 3600], ['maxPerRun', 0, 100000], ['maxCatchUpBlocks', 1, 100000]]) {
     if (!Number.isSafeInteger(c[key]) || c[key] < min || c[key] > max) errors.push(`${key} 必须是 ${min} 至 ${max} 的整数`);
   }
   if (!['latest', 'resume'].includes(c.restartScanMode)) errors.push('重新启动扫描起点无效');

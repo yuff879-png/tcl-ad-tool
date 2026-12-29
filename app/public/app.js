@@ -26,6 +26,7 @@ let statisticsFilter = { period: '15', timeZone: 'Asia/Shanghai', token: 'curren
 let recordDialog = null, recordDialogSequence = 0;
 let backendConnected = false;
 let settingsGroup = 'strategy', addressGroup = 'watch';
+let watchBase = { revision: 0, addresses: [] };
 const pageEyebrows = { batches: 'MANUAL DELIVERY', pool: 'WALLET POOL', overview: 'WORKSPACE OVERVIEW', statistics: 'CAMPAIGN ANALYTICS', settings: 'CAMPAIGN SETTINGS', addresses: 'AUDIENCE MANAGEMENT', records: 'DELIVERY HISTORY', guide: 'SUPPORT & MAINTENANCE' };
 const titles = { batches: ['批量投放', '手动名单优先发送，链上扫描照常运行。'], pool: ['投放钱包池', '数量自定义、分批准备，只使用免费带宽轮换投放。'], overview: ['投放总览', '从链上转账发现目标地址，按规则完成代币触达。'], settings: ['投放参数', '把投放策略、钱包和资源条件放在同一个地方。'],
   statistics: ['投放统计', '按日查看投放数量与实际消耗，掌握每一次触达的成本。'],
@@ -132,7 +133,26 @@ function syncLimitChoices() {
   $('#limit-number').hidden = !$('#limit-enabled').checked;
 }
 function markDirty() { dirty = true; renderDirty(); updateAddressCounts(); updateControls(); }
+function syncWatchEditor(config) {
+  if (config.watchRevision <= watchBase.revision) return;
+  const editor = $('#watched-addresses');
+  if (!dirty) editor.value = config.watchedAddresses.join('\n');
+  else {
+    // Preserve local edits (including deletions). Only merge addresses added
+    // since this draft began, without reformatting the text being typed.
+    const known = new Set([...watchBase.addresses, ...list(editor.value)]);
+    const added = config.watchedAddresses.filter(address => !known.has(address));
+    if (added.length) {
+      const suffix = (editor.value && !editor.value.endsWith('\n') ? '\n' : '') + added.join('\n');
+      editor.setRangeText(suffix, editor.value.length, editor.value.length, 'preserve');
+      toast('监听名单有新增，已合并到当前草稿，请核对后保存');
+    }
+  }
+  watchBase = { revision: config.watchRevision, addresses: config.watchedAddresses };
+  updateAddressCounts();
+}
 function fillConfig(config) {
+  watchBase = { revision: config.watchRevision, addresses: config.watchedAddresses };
   for (const input of $$('#settings-form [name]')) {
     if (input.name === 'limitMode') continue;
     if (input.type === 'checkbox') input.checked = Boolean(config[input.name] ?? input.defaultChecked);
@@ -161,6 +181,7 @@ function configInput() {
   }
   result.maxPerRun = $('#limit-enabled').checked ? Number(limit) : 0;
   result.watchedAddresses = list($('#watched-addresses').value); result.blacklist = list($('#blacklist').value);
+  result.watchRevision = watchBase.revision;
   result.clearSecrets = [$('#clear-private').checked ? 'privateKey' : '', $('#clear-api').checked ? 'apiKey' : '', $('#clear-pool-funding').checked ? 'poolFundingKey' : ''].filter(Boolean);
   return result;
 }
@@ -177,7 +198,9 @@ async function save() {
   if (snapshot && input.assetType !== snapshot.config.assetType && !await modal('切换到 ' + input.assetType + '？', '<p>一次只运行一种投放类型。当前已广播交易继续后台核查，不自动补发；切换后请重新预检并手动启动。</p>', '确认切换并保存')) return;
   const previous = new Set(snapshot?.config.watchedAddresses);
   const hasNewWatch = input.watchedAddresses.some(address => !previous.has(address));
-  const config = await api('config', input); fillConfig(config);
+  const config = await api('config', input);
+  if (config.watchRevision >= watchBase.revision) snapshot.config = config;
+  fillConfig(snapshot.config);
   toast(hasNewWatch ? '已保存。首次入库会检查广告代币余额，正式启动后只给零余额地址投放一次。' : '设置已保存');
 }
 $('#settings-form').addEventListener('input', markDirty);
@@ -534,9 +557,11 @@ $('#exit').addEventListener('click', () => act(async () => {
   }
 }));
 function renderState(state) {
+  if (snapshot && state.config.watchRevision < watchBase.revision) return;
   const first = !snapshot; snapshot = state;
   renderEnergyPlatform(state);
   if (first) fillConfig(state.config);
+  else syncWatchEditor(state.config);
   const c = state.config;
   const node = state.node || { source: c.hasApiKey ? 'primary' : 'public', state: 'ready' };
   const cooling = node.state === 'cooldown';

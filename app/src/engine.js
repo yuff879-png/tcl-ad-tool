@@ -3,6 +3,7 @@ const { Chain, decodeCandidates, transferEvents, sleep, checkedTransactionExpira
 const { validate, fingerprint, decimalUnits, formatUnits, redact, walletAddress, effectiveConfig } = require('./config');
 const { MAX_ATTEMPTS, FAILURE_LIMIT, nodeReason } = require('./delivery-retry');
 const crypto = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { Trc10Chain, validateNative } = require('./trc10');
 const { isRateLimitError, initialNodeStatus, COOLDOWN_MS } = require('./node-access');
 const { ManualRetry } = require('./manual-retry');
@@ -49,7 +50,9 @@ class Engine {
   }
   log(level, message) { this.store.log(level, redact(message, this.getConfig())); }
   getChain(config, queueGroup = 'foreground') {
-    const key = crypto.createHash('sha256').update(JSON.stringify([config, queueGroup])).digest('hex');
+    // Only decodeCandidates reads the watch list, directly from the engine.
+    // Do not retain a new RPC client and a copy of every list after each append.
+    const key = crypto.createHash('sha256').update(JSON.stringify([{ ...config, watchedAddresses: undefined }, queueGroup])).digest('hex');
     if (!this.chains.has(key)) this.chains.set(key, this.factory(config, { queueGroup }));
     const chain = this.chains.get(key);
     if (config.rpcUrl === this.getConfig().rpcUrl && config.apiKey === this.getConfig().apiKey) this.statusChain = chain;
@@ -260,11 +263,16 @@ class Engine {
     });
     return this.energyRecoveryPass;
   }
-  async wait(ms, queue = false) {
+  async wait(ms, wakeSlot = null) {
     await new Promise(resolve => {
-      const finish = () => { clearTimeout(timer); this.waiters.delete(finish); if (this.queueWaiter === finish) this.queueWaiter = null; resolve(); };
-      const timer = setTimeout(finish, ms); this.waiters.add(finish);
-      if (queue) this.queueWaiter = finish;
+      const finish = () => {
+        clearTimeout(timer); this.waiters.delete(finish);
+        if (wakeSlot && this[wakeSlot] === finish) this[wakeSlot] = null;
+        resolve();
+      };
+      const timer = ms === null ? null : setTimeout(finish, ms);
+      this.waiters.add(finish);
+      if (wakeSlot) this[wakeSlot] = finish;
     });
   }
   wakeAll() { for (const finish of [...this.waiters]) finish(); }
@@ -395,9 +403,49 @@ class Engine {
       || address === this.preflightResult?.token?.issuer || this.pool?.ownAddress(address)
       || this.store.hasRecipient(this.mode, address, source, this.config);
   }
+  prepareWatchAppend(next) {
+    if (this.energyRecoveryPass || this.energyRecovery?.status.checking) throw new Error('正在检查能量恢复，请稍后再添加');
+    if (this.closed || this.installPending || this.reconciling || (!this.running && this.busy)
+      || !['stopped', 'fault', 'running', 'energy_wait'].includes(this.state)
+      || this.running !== (this.state === 'running') || Boolean(this.energyRecovery) !== (this.state === 'energy_wait'))
+      throw new Error('当前任务状态正在变化，请稍后再添加');
+    const saved = this.getConfig(), previous = effectiveConfig(saved), updated = effectiveConfig(next);
+    const address = next.watchedAddresses.at(-1);
+    if (!address || saved.watchedAddresses.includes(address)
+      || !isDeepStrictEqual(next, { ...saved, watchedAddresses: [...saved.watchedAddresses, address] }))
+      throw new Error('只能在当前监听名单末尾添加一个新地址');
+    const active = this.running || Boolean(this.energyRecovery);
+    if (active && (!isDeepStrictEqual(this.config, previous) || this.cursorKey !== 'cursor:' + fingerprint(previous, this.mode)
+      || (this.energyRecovery && !this.recoveryCurrent(this.energyRecovery))))
+      throw new Error('运行中的配置与本机设置不一致，请重新确认');
+
+    // Clone committed progress before the caller atomically replaces config.json.
+    // A failed file write leaves all old keys and the active run untouched.
+    const scan = this.scanProgress();
+    this.store.transaction(() => {
+      for (const mode of ['live', 'simulate']) {
+        const from = 'cursor:' + fingerprint(previous, mode), to = 'cursor:' + fingerprint(updated, mode);
+        const height = this.store.getMeta(from);
+        if (!Number.isSafeInteger(height)) continue;
+        this.store.setMeta(to, height);
+        this.store.setMeta(to + ':dispatch-backlog', this.store.getMeta(from + ':dispatch-backlog'));
+      }
+    });
+    // Called synchronously after saving, before another block or timer can run.
+    return () => {
+      if (active) {
+        this.config.watchedAddresses = [...updated.watchedAddresses];
+        this.cursorKey = 'cursor:' + fingerprint(updated, this.mode);
+        if (this.energyRecovery) this.energyRecovery.config.watchedAddresses = [...updated.watchedAddresses];
+      }
+      this.registerWatches();
+      if (scan) this.store.setMeta('runtime:last-scan', { ...scan, scope: fingerprint(updated, 'runtime') });
+    };
+  }
   registerWatches() {
     const saved = this.getConfig(), config = effectiveConfig(saved);
     const added = this.store.syncWatchList(config);
+    if (this.running) { this.watchWaiter?.(); return; }
     if (!added.length) return;
     // Saving while paused may only read balances. Never put a send into a
     // paused queue. Unfinished checks and zero balances are rechecked at start.
@@ -426,11 +474,10 @@ class Engine {
       if (current()) this.log('warn', `监听入库检查未完成，启动后重试：${error.message}`);
     });
   }
-  async watchIntakeLoop() {
+  async watchIntakeLoop(keepAlive = false) {
     const { mode, config, store } = this;
-    let pending = store.pendingWatch(mode, config);
-    if (!pending.length) return;
-    const chain = this.getChain(config, 'watch');
+    const retryAt = new Map();
+    let chain;
     // Admit at most one waiting first delivery. A small run limit or a slow
     // sender must not consume the rest of an imported list on the next restart.
     const queued = store.db.prepare(`SELECT COUNT(*) n, COUNT(CASE WHEN source_asset='WATCH' THEN 1 END) intake
@@ -444,9 +491,12 @@ class Engine {
       return this.metrics.sent + this.metrics.simulated + row.n + reserved + Number(Boolean(this.activeDeliveryId)) >= config.maxPerRun;
     };
     let errors = 0;
-    while (this.running && pending.length) {
+    while (this.running) {
+      const watches = config.watchedAddresses;
       const retry = [];
-      for (const address of pending) {
+      for (const address of store.pendingWatch(mode, config)) {
+        if (retryAt.get(address) > Date.now()) continue;
+        retryAt.delete(address);
         while (this.running && full()) await this.wait(1000);
         if (!this.running) return;
         if (this.excludedRecipient(address, 'watch:' + address)) {
@@ -455,6 +505,7 @@ class Engine {
           continue;
         }
         let empty;
+        chain ||= this.getChain(config, 'watch');
         try { empty = await hasNoAdTokens(chain, address); }
         catch (error) {
           if (!this.running) return;
@@ -474,20 +525,27 @@ class Engine {
           if (!empty) this.log('info', `新增监听地址 ${address} 已持有广告代币，跳过首次投放`);
         }
       }
-      pending = retry;
-      if (this.running && pending.length) await this.wait(30000);
+      // Appends interrupt the idle/backoff wait, never the sender or RPC
+      // cooldown. Preserve older addresses' retry deadlines across a wake.
+      const now = Date.now();
+      for (const address of retry) retryAt.set(address, now + 30000);
+      if (!this.running || watches !== config.watchedAddresses) continue;
+      if (!retryAt.size && !keepAlive) return;
+      await this.wait(retryAt.size ? Math.max(0, Math.min(...retryAt.values()) - now) : null, 'watchWaiter');
     }
   }
   async scanOne(height) {
     const block = await this.chain.block(height);
+    const cursorKey = this.cursorKey;
     const found = decodeCandidates(block, this.config);
     const candidates = [], seen = new Set();
+    let skipped = 0;
     for (const item of found) {
       if (!this.running) return false;
       const targets = item.recipients.filter(address => !seen.has(address) && !this.excludedRecipient(address, item.txid));
-      this.metrics.skipped += item.recipients.length - targets.length;
+      skipped += item.recipients.length - targets.length;
       if (!targets.length) continue;
-      if (item.asset === 'USDT' && !await this.chain.verifyTrigger(item)) { this.metrics.skipped++; continue; }
+      if (item.asset === 'USDT' && !await this.chain.verifyTrigger(item)) { skipped++; continue; }
       // Both addresses can be watched. Keep one real tx hash for dedupe over
       // later rescans, and a second key only for the other side of this match.
       for (const [index, to] of targets.entries()) {
@@ -495,7 +553,10 @@ class Engine {
         candidates.push({ to, txid: index ? item.txid + ':in' : item.txid, asset: item.asset, amount: item.amount });
       }
     }
-    if (!this.running) return false;
+    // A watch may have been appended while a USDT receipt was being checked.
+    // Re-read this height under the new list instead of committing partial hits.
+    if (!this.running || cursorKey !== this.cursorKey) return false;
+    this.metrics.skipped += skipped;
     if (this.config.assetType === 'TRC10') {
       const cutoff = new Date(Date.now() - this.config.queueTtlMinutes * 60000).toISOString();
       this.store.db.prepare("UPDATE deliveries SET status='skipped_restart',dedupe_cleared_at=?,updated_at=?,detail='等待资源超过有效期，已略过' WHERE mode=? AND token=? AND asset_type='TRC10' AND source_kind='scan' AND status='queued' AND created_at<? AND txid IS NULL").run(new Date().toISOString(), new Date().toISOString(), this.mode, this.config.tokenContract, cutoff);
@@ -1123,14 +1184,14 @@ class Engine {
           try { this.wallet = await this.chain.resources(); this.lastResourceAt = Date.now(); }
           catch (error) { this.log('warn', `资源刷新失败：${error.message}`); }
         }
-        if (this.running) await this.wait((processed ? this.config.sendIntervalSeconds : this.config.pollSeconds) * 1000, !processed);
+        if (this.running) await this.wait((processed ? this.config.sendIntervalSeconds : this.config.pollSeconds) * 1000, processed ? null : 'queueWaiter');
     }
   }
   async loop() {
     const guard = promise => promise.catch(error => this.fail(error));
     // Await all workers even after an error: an already-broadcast send must finish
     // reconciliation before the app can unlock settings or close its database.
-    await Promise.all([guard(this.scanLoop()), guard(this.sendLoop()), guard(this.watchIntakeLoop())]);
+    await Promise.all([guard(this.scanLoop()), guard(this.sendLoop()), guard(this.watchIntakeLoop(true))]);
     this.manualBatches.holdUnsent();
     if (!this.closed) await this.confirmExecuted();
     if (this.failure) { this.state = 'fault'; this.lastError = redact(this.failure.message || String(this.failure), this.config); }

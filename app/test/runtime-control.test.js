@@ -164,12 +164,13 @@ test('last scan time is persisted only with a successfully committed block and s
   engine.running = false; await engine.close(); await restored.close(); independent.close();
 });
 
-async function appFixture(t, { makeUpdater, remoteUpgrade = false } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcl-runtime-api-')), dir = path.join(root, 'data'), c = linked(), requests = [], results = [];
+async function appFixture(t, { makeUpdater, remoteUpgrade = false, remoteWatch = false, settings } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcl-runtime-api-')), dir = path.join(root, 'data'), c = linked(settings), requests = [], results = [];
   atomicJson(path.join(dir, 'config.json'), c);
   let pending;
   const client = { policy: async () => policy(), ack: async () => ({ policy: policy() }),
-    runtime: async report => { requests.push(structuredClone(report)); return { command: pending, server_time: new Date().toISOString(), remote_upgrade_supported: remoteUpgrade }; },
+    runtime: async report => { requests.push(structuredClone(report)); return { command: pending, server_time: new Date().toISOString(),
+      remote_upgrade_supported: remoteUpgrade, remote_add_watch_supported: remoteWatch }; },
     claimCommand: async () => ({ execute: true, command: pending, server_time: new Date().toISOString() }),
     commandResult: async (id, result) => { results.push({ id, ...result }); return result; } };
   const chains = [];
@@ -187,8 +188,111 @@ async function appFixture(t, { makeUpdater, remoteUpgrade = false } = {}) {
     Origin: origin, 'X-TCL-Request': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const offer = async (extra = {}) => { pending = null; await app.runtimeControl.sync(); pending = command(requests.at(-1), extra); await app.runtimeControl.sync(); };
   t.after(async () => { await app.close(); fs.rmSync(root, { recursive: true, force: true }); });
-  return { app, client, request, requests, results, chains, offer };
+  const state = async () => (await fetch(origin + '/api/state', { headers: { Cookie: 'tcl_session=' + app.token } })).json();
+  return { app, client, request, requests, results, chains, offer, state, saved: () => JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')) };
 }
+
+test('remote watch persists while stopped without starting, leaking the list or duplicating intake', async t => {
+  const f = await appFixture(t, { remoteWatch: true });
+  const { runtimeControl: control, engine, store } = f.app;
+  const old = f.saved(), before = (await f.state()).config;
+  const prepare = await (await f.request('/api/prepare', {})).json();
+  assert.ok(prepare.confirmationToken);
+  const watch = { action: 'add_watch', watch_address: address(5) };
+  await f.offer(watch); await control.execution; await engine.watchPreview;
+  const updated = (await f.state()).config, after = f.saved();
+  assert.equal(f.requests[0].supported_actions, undefined);
+  assert.deepEqual(f.requests[1].supported_actions, ['start_live', 'pause', 'add_watch']);
+  assert.equal(f.results.at(-1).status, 'succeeded');
+  assert.deepEqual(after, { ...old, watchedAddresses: [...old.watchedAddresses, address(5)] });
+  assert.deepEqual(updated.watchedAddresses, after.watchedAddresses);
+  assert.equal(updated.watchRevision, before.watchRevision + 1);
+  assert.notEqual(control.configFingerprint(), f.requests.at(-1).config_fingerprint);
+  assert.equal((await f.request('/api/start', { mode: 'live', confirmationToken: prepare.confirmationToken })).status, 400);
+  assert.equal(engine.state, 'stopped');
+  assert.deepEqual(store.pendingWatch('live', after), [address(5)]);
+  store.finishWatch('live', after, address(5), false);
+  await f.offer(watch); await control.execution;
+  assert.equal(f.results.at(-1).status, 'succeeded'); assert.match(f.results.at(-1).detail, /已在/);
+  assert.deepEqual(store.pendingWatch('live', after), []);
+  assert.equal((await f.state()).config.watchRevision, updated.watchRevision);
+  assert.equal(store.records().total, 0);
+  assert.equal(f.chains.reduce((n, item) => n + item.signed + item.broadcasts, 0), 0);
+  for (const address of after.watchedAddresses) assert.ok(!JSON.stringify([f.requests, f.results]).includes(address));
+});
+
+test('a stale local form cannot erase remote additions, but a reviewed edit can', async t => {
+  const f = await appFixture(t, { remoteWatch: true });
+  const { watchRevision, watchedAddresses } = (await f.state()).config;
+  await f.offer({ action: 'add_watch', watch_address: address(7) }); await f.app.runtimeControl.execution;
+  for (const input of [{ watchRevision, watchedAddresses }, { watchedAddresses }]) {
+    assert.equal((await f.request('/api/config', { ...input, sendAmount: '999' })).status, 409);
+    assert.equal(f.saved().sendAmount, '168');
+    assert.deepEqual(f.saved().watchedAddresses, [...watchedAddresses, address(7)]);
+  }
+  const latest = (await f.state()).config;
+  const response = await f.request('/api/config', { watchRevision: latest.watchRevision, watchedAddresses });
+  assert.equal(response.status, 200);
+  assert.deepEqual(f.saved().watchedAddresses, watchedAddresses);
+  assert.equal((await response.json()).watchRevision, latest.watchRevision + 1);
+});
+
+test('remote watch updates the active run without restart, including with a pending transaction', async t => {
+  const f = await appFixture(t, { remoteWatch: true });
+  const { engine, runtimeControl: control, store } = f.app;
+  await engine.start('live');
+  const run = engine.runId, loop = engine.loopPromise;
+  store.offer('live', { to: address(3), txid: 'a'.repeat(64), asset: 'TRX', amount: '150' }, f.saved(), 10);
+  store.update(store.next('live').id, 'uncertain', { txid: 'b'.repeat(64) });
+  await f.offer({ action: 'add_watch', watch_address: address(4) }); await control.execution;
+  assert.equal(f.requests.at(-1).pending_count, 1);
+  assert.equal(f.results.at(-1).status, 'succeeded');
+  assert.equal(engine.state, 'running'); assert.equal(engine.runId, run); assert.equal(engine.loopPromise, loop);
+  assert.deepEqual(engine.config.watchedAddresses, [address(2), address(4)]);
+  assert.equal(store.pending().length, 1);
+});
+
+test('watch claim enforces target equality, checksum, exclusions and local configuration priority', async t => {
+  const f = await appFixture(t, { remoteWatch: true, settings: { blacklist: [address(8)] } });
+  const control = f.app.runtimeControl, original = f.client.claimCommand, before = f.saved();
+  for (const [target, reason] of [[address(1), /自有/], [address(8), /黑名单/], ['T'.repeat(34), /校验码/]]) {
+    await f.offer({ action: 'add_watch', watch_address: target }); await control.execution;
+    assert.equal(f.results.at(-1).status, 'failed'); assert.match(f.results.at(-1).detail, reason);
+  }
+  const watch = { action: 'add_watch', watch_address: address(6) };
+  for (const change of [{ watch_address: address(7) }, { action: 'start_live' }, { policy_revision: 9 }]) {
+    f.client.claimCommand = async () => {
+      const response = await original();
+      return { ...response, command: { ...response.command, ...change } };
+    };
+    await f.offer(watch); await control.execution;
+    assert.match(f.results.at(-1).detail, /原指令不一致/);
+  }
+  f.client.claimCommand = async () => { control.invalidate(); return original(); };
+  await f.offer(watch); await control.execution;
+  assert.equal(f.results.at(-1).status, 'failed');
+  assert.deepEqual(f.saved(), before); assert.equal(f.app.engine.state, 'stopped');
+});
+
+test('watch capability rollback preserves upgrades and rejects an old action interpreted as a start', async t => {
+  const f = fixture(t); enableUpgrade(f);
+  f.control.addWatch = () => assert.fail('unexpected watch');
+  const runtime = f.client.runtime;
+  f.client.runtime = async report => ({ ...await runtime(report), remote_add_watch_supported: true });
+  await f.tick(); await f.tick();
+  assert.deepEqual(f.calls.reports.at(-1).supported_actions, ['start_live', 'pause', 'upgrade', 'add_watch']);
+  const old = f.offer({ action: 'add_watch', watch_address: address(4) });
+  f.client.runtime = async report => {
+    if (report.supported_actions.includes('add_watch')) throw Object.assign(new Error('old schema'), { status: 422 });
+    return { ...await runtime(report), command: { ...old, action: 'start_live' } };
+  };
+  await f.tick();
+  assert.deepEqual(f.calls.reports.at(-1).supported_actions, ['start_live', 'pause', 'upgrade']);
+  assert.notEqual(f.calls.reports.at(-1).config_fingerprint, old.config_fingerprint);
+  f.client.runtime = runtime; f.offer({ action: 'add_watch', watch_address: address(4) }); await f.tick();
+  f.offer({ action: 'start_live', watch_address: address(4) }); await f.tick();
+  assert.equal(f.calls.claims.length, 0); assert.equal(f.calls.starts, 0);
+});
 
 test('server remote start uses the real live preflight and refuses configuration edits while it runs', async t => {
   const f = await appFixture(t); let enter, release;

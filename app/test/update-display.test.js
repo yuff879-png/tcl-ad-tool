@@ -15,6 +15,7 @@ function updateView() {
     if (!elements.has(selector)) elements.set(selector, {
       classList: { add() {}, toggle() {}, remove() {} },
       dataset: {}, style: {}, value: '', textContent: '', hidden: false,
+      setRangeText(text, start, end) { this.value = this.value.slice(0, start) + text + this.value.slice(end); },
       addEventListener() {}, removeAttribute() {}, setAttribute() {}, scrollTo() {},
     });
     return elements.get(selector);
@@ -22,16 +23,36 @@ function updateView() {
   const context = vm.createContext({
     document: { querySelector: element, querySelectorAll: () => [], documentElement: element('html'), addEventListener() {} },
     window: { addEventListener() {}, scrollTo() {} }, navigator: {},
-    fetch: () => new Promise(() => {}), setTimeout() {}, setInterval() {}, AbortSignal,
+    fetch: () => new Promise(() => {}), setTimeout() {}, setInterval() {}, clearTimeout() {}, AbortSignal,
     Date: class extends Date { static now() { return now; } },
   });
   vm.runInContext(source, context, { filename: 'public/app.js' });
   return {
-    element,
+    context, element,
     text: selector => element(selector).textContent,
     render: download => context.renderUpdate({ available: true, currentVersion: '1.3.19', latestVersion: '1.3.20', download }),
   };
 }
+
+test('watch updates merge only new addresses into an open draft and retain its revision for save', () => {
+  const { context, element } = updateView();
+  const original = { watchRevision: 0, watchedAddresses: ['original'], blacklist: [] };
+  context.fillConfig(original);
+  const editor = element('#watched-addresses');
+  context.syncWatchEditor({ watchRevision: 1, watchedAddresses: ['original', 'remote'] });
+  assert.equal(editor.value, 'original\nremote');
+  editor.value = 'remote\nmanual';
+  vm.runInContext('dirty = true', context);
+  const newest = { watchRevision: 2, watchedAddresses: ['original', 'remote', 'manual', 'added'] };
+  context.syncWatchEditor(newest);
+  context.syncWatchEditor(newest);
+  context.syncWatchEditor(original);
+  assert.equal(editor.value, 'remote\nmanual\nadded');
+  const form = context.configInput();
+  assert.equal(form.watchRevision, 2);
+  assert.deepEqual([...form.watchedAddresses], ['remote', 'manual', 'added']);
+  assert.equal(vm.runInContext('dirty', context), true);
+});
 
 test('automatic network retry retains progress and hides the last transfer speed', () => {
   const view = updateView();

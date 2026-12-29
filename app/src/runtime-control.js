@@ -8,7 +8,7 @@ const VERSION = require('../package.json').version;
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const STATES = new Set(['stopped', 'starting', 'running', 'stopping', 'fault', 'energy_wait']);
 const ACTIONS = ['start_live', 'pause'];
-const COMMAND_LABELS = { start_live: '启动', pause: '暂停', upgrade: '升级' };
+const COMMAND_LABELS = { start_live: '启动', pause: '暂停', upgrade: '升级', add_watch: '添加监听地址' };
 const UPGRADE_TIMEOUT_MS = 15 * 60 * 1000;
 const UPGRADE_DOWNLOAD_SECONDS = 24 * 60 * 60;
 const PROGRESS_TIMEOUT_MS = 1500;
@@ -19,7 +19,7 @@ const integerOrNull = value => Number.isSafeInteger(value) && value >= 0 ? value
 // and configuration; a reconnect or restart cannot turn it into a schedule.
 class RuntimeControl {
   constructor(store, getConfig, engine, { factory = (origin, token) => new RentalClient(origin, token),
-    startLive, pause, upgrade, collectDiagnostics, idleReason = () => '', pauseReason = idleReason, instanceId = crypto.randomUUID(), monotonic = () => performance.now() } = {}) {
+    startLive, pause, upgrade, addWatch, collectDiagnostics, idleReason = () => '', pauseReason = idleReason, instanceId = crypto.randomUUID(), monotonic = () => performance.now() } = {}) {
     this.store = store; this.getConfig = getConfig; this.engine = engine; this.factory = factory;
     this.startLive = startLive; this.pause = pause; this.upgrade = upgrade; this.idleReason = idleReason; this.pauseReason = pauseReason;
     this.instanceId = instanceId; this.monotonic = monotonic;
@@ -27,6 +27,7 @@ class RuntimeControl {
     this.salt = crypto.randomBytes(32); this.generation = 0; this.sequence = 0; this.bindingKey = null; this.pendingReport = null;
     this.runtimeEstablished = false; this.legacyUntil = 0; this.legacyMode = false; this.pendingReportUncertain = false;
     this.serverUpgrade = false; this.activeUpgrade = null;
+    this.serverAddWatch = false; this.addWatch = addWatch;
     this.closed = false; this.timer = null; this.pass = null; this.execution = null;
     this.results = new Map(); this.error = ''; this.lastSync = null;
   }
@@ -70,7 +71,10 @@ class RuntimeControl {
   }
   report(sequence = ++this.sequence) {
     const config = effectiveConfig(this.getConfig()), scan = this.engine.scanProgress?.();
-    return { protocol_version: 1, supported_actions: this.serverUpgrade && this.upgrade ? [...ACTIONS, 'upgrade'] : [...ACTIONS],
+    const actions = [...ACTIONS];
+    if (this.serverUpgrade && this.upgrade) actions.push('upgrade');
+    if (this.serverAddWatch && this.addWatch) actions.push('add_watch');
+    return { protocol_version: 1, supported_actions: actions,
       client_version: VERSION, instance_id: this.instanceId, sequence,
       state: STATES.has(this.engine.state) ? this.engine.state : 'stopped', mode: this.engine.mode === 'simulate' ? 'simulate' : 'live',
       last_scan_at: scan?.at || null, scan_height: integerOrNull(scan?.height), head_height: integerOrNull(this.engine.headHeight),
@@ -87,11 +91,15 @@ class RuntimeControl {
     if (!command || !UUID.test(command.id) || typeof command.action !== 'string'
       || !Object.hasOwn(COMMAND_LABELS, command.action) || command.instance_id !== this.instanceId
       || command.config_fingerprint !== this.configFingerprint()
-      || (command.action === 'start_live' && (!Number.isSafeInteger(command.policy_revision) || command.policy_revision < 0))
+      || (['start_live', 'add_watch'].includes(command.action) && (!Number.isSafeInteger(command.policy_revision) || command.policy_revision < 0))
       || !Number.isFinite(created) || !Number.isFinite(expires) || !Number.isFinite(server)
       || expires <= created || expires - created > 60000 || server < created || expires <= server) throw new Error('远程指令无效或已过期');
     if (command.action === 'upgrade' && (!this.serverUpgrade || !this.upgrade || typeof command.target_version !== 'string'
       || compareVersions(command.target_version, VERSION) <= 0)) throw new Error('远程升级目标版本必须高于当前版本');
+    if (command.action === 'add_watch') {
+      if (!this.serverAddWatch || !this.addWatch || typeof command.watch_address !== 'string'
+        || !/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(command.watch_address)) throw new Error('远程添加监听地址请求无效');
+    } else if (Object.hasOwn(command, 'watch_address')) throw new Error('远程指令与监听地址操作不一致');
     return requestedAt + Math.min(60000, expires - server);
   }
   assertCurrent(binding, command, deadline) {
@@ -169,7 +177,8 @@ class RuntimeControl {
       let deadline = this.validateCommand(command, serverTime, requestedAt);
       this.assertCurrent(binding, command, deadline);
       const blocked = command.action === 'pause' ? this.pauseReason()
-        : command.action === 'upgrade' ? this.upgradeBlockReason(allowRunningUpgrade) : this.startBlockReason();
+        : command.action === 'upgrade' ? this.upgradeBlockReason(allowRunningUpgrade)
+        : command.action === 'start_live' ? this.startBlockReason() : '';
       if (blocked) throw new Error(blocked);
       // Durably burn the command before attempting the claim. If its response
       // is lost, this process must not retry the action using a later response.
@@ -178,13 +187,21 @@ class RuntimeControl {
       const claim = await client.claimCommand(command.id, { instance_id: this.instanceId, config_fingerprint: command.config_fingerprint });
       if (claim?.execute !== true) throw new Error('平台未授权执行此指令');
       const fields = ['id', 'action', 'instance_id', 'config_fingerprint', 'expires_at'];
-      if (command.action === 'start_live') fields.push('policy_revision');
+      if (['start_live', 'add_watch'].includes(command.action)) fields.push('policy_revision');
+      if (command.action === 'add_watch') fields.push('watch_address');
       if (command.action === 'upgrade') fields.push('target_version');
       if (!fields.every(field => claim.command?.[field] === command[field])) throw new Error('平台领取应答与原指令不一致');
       deadline = Math.min(deadline, this.validateCommand(claim.command, claim.server_time, claimAt));
       this.assertCurrent(binding, command, deadline);
       const guard = () => this.assertCurrent(binding, command, deadline);
-      if (command.action === 'pause') {
+      if (command.action === 'add_watch') {
+        const reason = this.idleReason();
+        if (reason) throw new Error(reason);
+        // Synchronous append changes the fingerprint. Only guard the old
+        // configuration up to the commit, never re-check it after saving.
+        const detail = this.addWatch(command.watch_address, guard);
+        this.rememberResult(binding, command, 'succeeded', detail);
+      } else if (command.action === 'pause') {
         await this.pause(guard);
         guard();
         if (!['stopped', 'fault'].includes(this.engine.state) || this.engine.running || this.engine.busy || this.engine.energyRecovery) throw new Error('任务尚未完全暂停，请查看 TCL 日志');
@@ -212,18 +229,23 @@ class RuntimeControl {
             return progress.report(stage, percent);
           }, background);
         } finally { this.activeUpgrade = null; progress.close(); }
-      } else {
+      } else if (command.action === 'start_live') {
         await this.startLive(guard);
         if (this.engine.state !== 'running' || this.engine.mode !== 'live' || this.engine.running !== true) throw new Error('启动后任务未处于正式投放状态，请查看 TCL 日志');
         this.rememberResult(binding, command, 'succeeded', '正式投放已启动');
         this.engine.log('info', '已按平台确认启动正式投放；使用本机当前投放参数');
-      }
+      } else throw new Error('不支持的远程指令');
     } catch (error) {
       this.rememberResult(binding, command, 'failed', error.message || String(error));
       const label = Object.hasOwn(COMMAND_LABELS, command.action) ? COMMAND_LABELS[command.action] : '操作';
       this.engine.log('warn', `远程${label}未完成：` + redact(error.message || String(error), this.getConfig()));
     }
     await this.flushResults();
+    // Publish the new fingerprint promptly for the next customer action.
+    if (this.timer && command.action === 'add_watch' && command.config_fingerprint !== this.configFingerprint()) {
+      await this.pass;
+      void this.sync();
+    }
   }
   sync() {
     if (this.pass) return this.pass;
@@ -237,7 +259,7 @@ class RuntimeControl {
           if (this.bindingKey !== null) { this.diagnostics.reset(); this.instanceId = crypto.randomUUID(); this.invalidate(); }
           this.bindingKey = key; this.sequence = 0; this.pendingReport = null;
           this.runtimeEstablished = false; this.legacyUntil = 0; this.legacyMode = false; this.pendingReportUncertain = false;
-          this.serverUpgrade = false;
+          this.serverUpgrade = false; this.serverAddWatch = false;
         }
         const requestedAt = this.monotonic();
         // A newly launched instance must establish sequence 1. Reuse that
@@ -257,16 +279,22 @@ class RuntimeControl {
           }
         };
         const sendCompatibleReport = async () => {
-          try { return await sendReport(); }
-          catch (error) {
-            if (error.status !== 422 || !this.pendingReport.supported_actions?.includes('upgrade')) throw error;
-            if (!this.unchanged(binding) || this.closed) return;
-            this.serverUpgrade = false;
-            this.invalidate();
-            this.pendingReport = this.report(this.pendingReportUncertain ? undefined : this.pendingReport.sequence);
-            this.pendingReportUncertain = false;
-            return sendReport();
+          // Roll back one capability at a time. A server without watch
+          // commands can still offer upgrades and pause.
+          for (const action of ['add_watch', 'upgrade']) {
+            if (!this.pendingReport.supported_actions?.includes(action)) continue;
+            try { return await sendReport(); }
+            catch (error) {
+              if (error.status !== 422) throw error;
+              if (!this.unchanged(binding) || this.closed) return;
+              if (action === 'add_watch') this.serverAddWatch = false;
+              else this.serverUpgrade = false;
+              this.invalidate();
+              this.pendingReport = this.report(this.pendingReportUncertain ? undefined : this.pendingReport.sequence);
+              this.pendingReportUncertain = false;
+            }
           }
+          return sendReport();
         };
         let response;
         try { response = await sendCompatibleReport(); }
@@ -298,6 +326,7 @@ class RuntimeControl {
           else active.lastContact = requestedAt;
         }
         this.serverUpgrade = response?.remote_upgrade_supported === true;
+        this.serverAddWatch = response?.remote_add_watch_supported === true;
         this.pendingReport = null; this.pendingReportUncertain = false; this.runtimeEstablished = true;
         this.lastSync = new Date().toISOString(); this.error = '';
         const instanceId = this.instanceId;
