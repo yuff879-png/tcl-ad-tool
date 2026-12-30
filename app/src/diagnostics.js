@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { readFaultSummary } = require('./fault-log');
 const { version: VERSION } = require('../package.json');
 
 const MAX_BYTES = 65536;
@@ -152,10 +153,14 @@ async function collectDiagnostics({ store, root, dataDir }, signal) {
     readBoundedFile(dataDir, 'desktop-error.log', 16384, true),
   ]);
   signal?.throwIfAborted();
-  const runtime = runtimeSummary(store.diagnosticLogs());
+  const faults = readFaultSummary(dataDir);
+  let runtime;
+  try { runtime = runtimeSummary(store.diagnosticLogs()); }
+  catch { runtime = ['本地运行日志暂不可读']; }
   return boundedText([
     `TCL ${VERSION} 运行诊断`,
     '', '最近安装结果', ...updateSummary(result),
+    '', '后台故障与恢复摘要（UTC）', ...(faults.length ? faults : ['无可读取的故障记录']),
     '', '最近运行日志摘要', ...(runtime.length ? runtime : ['无可识别的运行事件']),
     '', '启动错误摘要', ...startupSummary(startup), ...startupSummary(desktop),
   ].join('\n'));

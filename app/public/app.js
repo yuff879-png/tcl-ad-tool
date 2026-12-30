@@ -228,7 +228,7 @@ for (const [selector, target] of [['#import-watch', '#watched-addresses'], ['#im
   });
 }
 function updateControls() {
-  const recovering = Boolean(snapshot?.energyRecovery);
+  const recovering = Boolean(snapshot?.energyRecovery || snapshot?.backendRecovery);
   const active = snapshot && (['running', 'starting', 'stopping'].includes(snapshot.state) || recovering || snapshot.pool?.running);
   for (const selector of ['#energy-pair', '#energy-disconnect', '#energy-platform-url', '#energy-pair-code']) $(selector).disabled = Boolean(active || pendingAction || dirty || exited);
   $('#energy-sync').disabled = Boolean(pendingAction || exited);
@@ -240,7 +240,7 @@ function updateControls() {
   for (const el of $$('#settings-form input, #settings-form select, #watched-addresses, #blacklist, .save-button, #save-top, #import-watch, #import-black, #discard')) el.disabled = Boolean(active || pendingAction || exited);
   for (const el of $$('#discard-settings, #show-key, #import-active, [data-click=preflight]')) el.disabled = Boolean(active || pendingAction || exited || (el.dataset.click === 'preflight' && dirty));
   $('#settings-lock').hidden = !active;
-  text('#settings-lock b', recovering ? '正在等待能量恢复，参数已锁定' : '任务运行中，参数已锁定');
+  text('#settings-lock b', snapshot?.backendRecovery ? '正在核查中断任务，参数已锁定' : recovering ? '正在等待能量恢复，参数已锁定' : '任务运行中，参数已锁定');
   text('#settings-lock span', recovering ? '点击上方「取消自动恢复」后即可修改开关和参数。' : '返回投放总览暂停后即可编辑。');
   $('[name=maxPerRun]').disabled = Boolean(active || pendingAction || exited || !$('#limit-enabled').checked);
   $('[name=maxPerRun]').required = $('#limit-enabled').checked;
@@ -513,7 +513,7 @@ $('#start').addEventListener('click', () => act(async () => {
   }
   await api('start', { mode: selectedMode, confirmationToken }); toast(selectedMode === 'live' ? '正式投放已启动' : '模拟监听已启动');
 }));
-function pauseDelivery() { return act(async () => { const recovering = Boolean(snapshot?.energyRecovery); await api('stop', {}); toast(recovering ? '已取消自动恢复，后续需手动启动' : '已请求暂停，等待当前处理完成'); }); }
+function pauseDelivery() { return act(async () => { const recovering = Boolean(snapshot?.energyRecovery || snapshot?.backendRecovery); await api('stop', {}); toast(recovering ? '已取消自动恢复，后续需手动启动' : '已请求暂停，等待当前处理完成'); }); }
 $('#stop').addEventListener('click', pauseDelivery);
 $('#cancel-energy-recovery').addEventListener('click', pauseDelivery);
 $('#reconcile').addEventListener('click', () => act(async () => { const results = await api('reconcile', {}); toast(results.length ? `已核查 ${results.length} 笔，确认到账 ${results.filter(r => r.confirmed).length} 笔` : '没有待确认交易'); }));
@@ -590,7 +590,12 @@ function renderState(state) {
     text('#run-title', recovery.checking ? '正在检查，达标后自动继续' : '等待能量恢复，达标后自动继续');
     text('#run-description', `每 ${recovery.intervalSeconds} 秒检查投放钱包。恢复后只扫描新区块、处理新触发；本次地址上限继续累计。`);
   }
-  if (cooling && state.state === 'running') {
+  if (state.backendRecovery) {
+    text('#run-status', '正在恢复'); $('#run-status').className = 'badge warning';
+    text('#run-title', '正在核查中断前的任务');
+    text('#run-description', '先核对原交易和平台订单，通过预检后继续上次扫描。可随时取消自动恢复。');
+  }
+  if (cooling && state.state === 'running' && !state.backendRecovery) {
     text('#run-status', '节点限流 · 等待恢复'); $('#run-status').className = 'badge warning';
     text('#run-description', '任务保持运行，恢复后接着当前区块和队列继续；不会消耗投放重试次数或触发连续失败暂停。');
   }
@@ -947,7 +952,7 @@ function confirmUpdate() { return act(async () => {
   if (updateRelease?.download?.phase !== 'ready' || dirty) return;
   const version = updateRelease.download.version;
   updatePromptVersion = null;
-  const active = snapshot?.state === 'running' || snapshot?.energyRecovery || snapshot?.pool?.running;
+  const active = snapshot?.state === 'running' || snapshot?.energyRecovery || snapshot?.backendRecovery || snapshot?.pool?.running;
   const approved = await modal('下载完成，安装 v' + version + '？',
     '<p>更新包已下载并通过校验。</p><p>' + (active ? '<strong>确认后会先暂停投放</strong>，不再开始新交易；已广播交易和待核查记录会保留。' : '确认后将自动备份并安装，随后重新打开程序。') + '</p><p>安装时会显示独立进度窗口，持续展示当前步骤和已用时间。</p><p>钱包、参数和历史记录保留，更新后保持暂停。</p>', active ? '暂停并安装更新' : '确认安装更新');
   if (!approved) return;

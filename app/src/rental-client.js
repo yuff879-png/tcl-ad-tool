@@ -39,7 +39,7 @@ class RentalClient {
   pair(input) { return this.request('pair', input); }
   policy() { return this.request('policy'); }
   ack(input) { return this.request('ack', input); }
-  runtime(input) { return this.request('runtime', input); }
+  runtime(input, signal) { return this.request('runtime', input, signal); }
   claimCommand(id, input) { return this.request('commands/' + encodeURIComponent(id) + '/claim', input); }
   commandResult(id, input) { return this.request('commands/' + encodeURIComponent(id) + '/result', input); }
   commandProgress(id, input, signal) { return this.request('commands/' + encodeURIComponent(id) + '/progress', input, signal); }

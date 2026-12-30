@@ -5,7 +5,7 @@ if (require.main === module && process.argv.includes('--open')) {
   const fs = require('node:fs'), path = require('node:path');
   const root = path.resolve(__dirname, '..');
   require('./desktop-launch').launchDesktop(root).catch(error => {
-    fs.appendFileSync(path.join(root, 'startup-error.log'), `${new Date().toISOString()} ${error.message}\n`);
+    require('./fault-log').recordFault(process.env.TCL_DATA_DIR || path.join(root, 'data'), { phase: 'startup', error });
     try { if (process.env.TCL_STARTUP_STATUS) fs.writeFileSync(process.env.TCL_STARTUP_STATUS, 'error\n' + error.message); } catch {}
     process.exitCode = 1;
   });
@@ -15,6 +15,9 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { recordFault, installFaultMonitor } = require('./fault-log');
+if (require.main === module) installFaultMonitor(process.env.TCL_DATA_DIR || path.resolve(__dirname, '../data'));
+const { CrashRecovery } = require('./crash-recovery');
 const { spawn } = require('node:child_process');
 const { backup } = require('node:sqlite');
 const { TronWeb } = require('tronweb');
@@ -113,6 +116,15 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
   const token = crypto.randomBytes(32).toString('hex'), instanceId = crypto.randomUUID();
   let confirmation = null, closed = false, closing = false, idleTimer, presence, operation = false, installing = false, closePromise, startPromise;
   let remotePausing = false, remoteStopCall = false, remoteUpgrading = false;
+  const recovery = new CrashRecovery({ engine, store, desktop, dataDir, closing: () => closing || closed || installing });
+  engine.onFault = (error, phase) => {
+    recordFault(dataDir, { phase, error });
+    if (engine.mode === 'live' && engine.failure && !closing && !remotePausing && !recovery.cancelled
+      && error?.code !== 'INSUFFICIENT_ENERGY') engine.desktopFault = true;
+  };
+  engine.onRunState = (active, options) => recovery.runState(active, options);
+  engine.onStreak = () => recovery.updateProof();
+  engine.recoveringBackend = () => recovery.active;
   let boundPort;
   function assertIdle(allowEnergyRecovery = false) { if (installing) throw new Error('正在安装更新，请等待新窗口打开'); if (remotePausing || operation || pool.running || engine.busy || (!allowEnergyRecovery && engine.energyRecovery) || ['running', 'starting', 'stopping'].includes(engine.state)) throw new Error('请先暂停任务或取消自动恢复，等待当前处理完成后再操作'); }
   async function exclusive(fn, allowEnergyRecovery = false) { assertIdle(allowEnergyRecovery); operation = true; try { return await fn(); } finally { operation = false; } }
@@ -187,7 +199,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
   } : undefined;
   const runtimeControl = new RuntimeControl(store, () => config, engine, { factory: rentalFactory, instanceId,
     collectDiagnostics: signal => collectDiagnostics({ store, root: ROOT, dataDir }, signal),
-    idleReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : remotePausing || operation || pool.running ? '本机操作正在进行' : '',
+    idleReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : recovery.active ? '正在核查中断任务' : remotePausing || operation || pool.running ? '本机操作正在进行' : '',
     pauseReason: () => closing || closed ? '程序正在退出' : installing ? '正在安装更新' : remotePausing || operation ? '本机操作正在进行' : '',
     addWatch: (address, assertCurrent) => {
       assertCurrent();
@@ -207,7 +219,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
       config = next; watchRevision++;
       confirmation = null; engine.manualRetry.cancel(); engine.manualBatches.cancelPreview();
       if (engine.state === 'stopped') engine.preflightResult = null;
-      try { apply(); }
+      try { apply(); recovery.updateProof(); }
       catch (error) {
         engine.log('warn', '监听地址已保存，更新当前任务失败：' + error.message);
         throw new Error('地址已保存，当前任务未确认同步，请在 TCL 核对并重启软件');
@@ -255,6 +267,10 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
     return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
   }
   async function pause(reason, remote = false) {
+    if (recovery.active) {
+      recovery.cancel();
+      await recovery.task;
+    }
     if (!remote) runtimeControl.invalidate();
     // Suppress only our synchronous stop calls. Actual local actions during
     // an await still invalidate this command and keep their priority.
@@ -290,6 +306,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
       await pause();
       while (operation) await new Promise(resolve => setTimeout(resolve, 25));
       await remoteClosed;
+      if (automaticRuntime) await runtimeControl.reportStopped();
       await updater.stopDownload?.();
       await deliveryReporter.close();
       await pool.close();
@@ -326,6 +343,11 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
         if (closing || closed) return send(res, 409, { error: '程序正在退出' });
         let result;
         const route = req.method + ' ' + url.pathname;
+        if (recovery.active && mutating && !['/api/heartbeat', '/api/stop', '/api/exit', '/api/energy/sync', '/api/update/check'].includes(url.pathname))
+          return send(res, 409, { error: '正在核查中断任务，请先取消自动恢复' });
+        if (recovery.active && (route === 'POST /api/stop' || route === 'POST /api/exit')) {
+          recovery.cancel(); await recovery.task;
+        }
         // Local control takes priority over any not-yet-started remote command.
         // Background UI heartbeats and read-only sync/update checks do not
         // invalidate the configuration the customer is reviewing on the web.
@@ -379,7 +401,7 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
               engine.log('info', '已安全恢复独立本地模式；后续需手动启动'); return energyPolicy.snapshot();
             }); break;
           }
-          case 'GET /api/state': result = { ...engine.snapshot(), config: editorConfig(), migration: store.getMeta('migration'), lastAddressReset: store.getMeta('lastAddressReset'), version: VERSION, uiConnection: presence?.snapshot(), update: updater.snapshot() }; break;
+          case 'GET /api/state': result = { ...engine.snapshot(), backendRecovery: recovery.active, config: editorConfig(), migration: store.getMeta('migration'), lastAddressReset: store.getMeta('lastAddressReset'), version: VERSION, uiConnection: presence?.snapshot(), update: updater.snapshot() }; break;
           case 'GET /api/logs': result = store.logs(Math.max(0, Number(url.searchParams.get('after')) || 0)); break;
           case 'GET /api/pool': result = { ...pool.snapshot(), wallets: pool.wallets(Object.fromEntries(url.searchParams)), batches: pool.batches() }; break;
           case 'POST /api/pool/unlock': result = await exclusive(() => pool.unlock(input.password, input.initialize === true)); break;
@@ -560,8 +582,13 @@ async function createApp({ dataDir = process.env.TCL_DATA_DIR || path.join(ROOT,
     presence = new PresenceMonitor({ probe: windowProbe, engine, pool, close, canClose: () => !engine.busy && !pool.running && !operation });
     idleTimer = setInterval(() => presence.tick(), 10000);
   }
-  engine.log('info', '投放工作台已就绪。默认暂停，正式投放需要在本机或已绑定平台确认');
-  return { server, store, engine, energyPolicy, deliveryReporter, runtimeControl, pool, close, pause, port: boundPort, token, instanceId, url: `http://127.0.0.1:${boundPort}/?token=${token}` };
+  try { engine.log('info', recovery.active ? '投放工作台已就绪，等待核查中断任务' : '投放工作台已就绪。默认暂停，正式投放需要在本机或已绑定平台确认'); }
+  catch (error) {
+    recordFault(dataDir, { phase: 'startup', reason: 'storage', error });
+    engine.fail(error, 'startup');
+  }
+  return { server, store, engine, energyPolicy, deliveryReporter, runtimeControl, pool, close, pause,
+    resumeInterrupted: key => recovery.resume(key), port: boundPort, token, instanceId, url: `http://127.0.0.1:${boundPort}/?token=${token}` };
 }
 async function main() {
   const isDesktop = process.argv.includes('--desktop-backend') && Boolean(process.send);
@@ -582,6 +609,9 @@ async function main() {
   process.once('exit', cleanup);
   try {
     const desktop = isDesktop ? { pid: Number(process.env.TCL_DESKTOP_PID) || 0,
+      restoreExpected: process.argv.includes('--recover-backend'),
+      restoreMode: process.argv.includes('--recover-simulation') ? 'simulate' : 'live',
+      onRun: (key, mode) => notifyDesktop({ type: 'run-state', key, mode }),
       onInstalling: () => notifyDesktop({ type: 'installing' }), onExit: () => notifyDesktop({ type: 'exit-requested' }),
       onClosed: () => { notifyDesktop({ type: 'closed' }); if (process.connected) process.disconnect(); } } : null;
     app = await createApp({ dataDir, idleExit: !isDesktop, desktop });
@@ -606,7 +636,7 @@ async function main() {
 }
 function reportStartup(status) { if (process.env.TCL_STARTUP_STATUS) fs.writeFileSync(process.env.TCL_STARTUP_STATUS, status, 'utf8'); }
 if (require.main === module) main().catch(error => {
-  fs.appendFileSync(path.join(ROOT, 'startup-error.log'), `${new Date().toISOString()} ${error.message}\n`);
+  recordFault(process.env.TCL_DATA_DIR || path.join(ROOT, 'data'), { phase: 'startup', error });
   try { reportStartup('error\n' + error.message); } catch { /* Launcher also checks process exit. */ }
   process.exitCode = 1;
   if (process.connected) process.disconnect();

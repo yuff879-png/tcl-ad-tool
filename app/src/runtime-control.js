@@ -71,15 +71,18 @@ class RuntimeControl {
   }
   report(sequence = ++this.sequence) {
     const config = effectiveConfig(this.getConfig()), scan = this.engine.scanProgress?.();
+    const interrupted = this.engine.recoveringBackend?.();
+    const fault = this.engine.desktopFault && this.engine.state === 'fault';
     const actions = [...ACTIONS];
     if (this.serverUpgrade && this.upgrade) actions.push('upgrade');
     if (this.serverAddWatch && this.addWatch) actions.push('add_watch');
     return { protocol_version: 1, supported_actions: actions,
       client_version: VERSION, instance_id: this.instanceId, sequence,
-      state: STATES.has(this.engine.state) ? this.engine.state : 'stopped', mode: this.engine.mode === 'simulate' ? 'simulate' : 'live',
+      state: interrupted ? 'starting' : STATES.has(this.engine.state) ? this.engine.state : 'stopped', mode: this.engine.mode === 'simulate' ? 'simulate' : 'live',
       last_scan_at: scan?.at || null, scan_height: integerOrNull(scan?.height), head_height: integerOrNull(this.engine.headHeight),
       pending_count: this.pendingCount(), config_fingerprint: this.configFingerprint(),
-      last_error: redact(this.engine.lastError || this.engine.resourceWait || '', this.getConfig()).slice(0, 500),
+      last_error: interrupted && this.engine.mode === 'live' ? 'TCL 正在恢复中断任务'
+        : fault ? 'TCL 异常暂停：请查看本机故障摘要' : redact(this.engine.lastError || this.engine.resourceWait || '', this.getConfig()).slice(0, 500),
       start_block_reason: this.startBlockReason(),
       start_config: { asset_type: config.assetType, token: String(config.tokenContract || '').slice(0, 80),
         amount: String(config.sendAmount).slice(0, 100), send_interval_seconds: config.sendIntervalSeconds,
@@ -349,5 +352,21 @@ class RuntimeControl {
     this.timer = setTimeout(tick, 0); this.timer.unref();
   }
   async close() { this.closed = true; this.diagnostics.reset(); this.invalidate(); clearTimeout(this.timer); await this.pass; await this.execution; }
+  // After close() the poller cannot race this final report or execute any
+  // command returned with it. Never wait indefinitely on a weak connection.
+  async reportStopped() {
+    if (!this.closed || !this.runtimeEstablished || this.engine.running || this.engine.busy) return;
+    let timer;
+    try {
+      const binding = this.binding();
+      if (!binding || this.bindingKey !== JSON.stringify([binding.origin, binding.device, binding.wallet, binding.token])) return;
+      const report = { ...this.report(), state: 'stopped', last_error: '' };
+      if (this.legacyMode) delete report.supported_actions;
+      const controller = new AbortController();
+      await Promise.race([this.factory(binding.origin, binding.token).runtime(report, controller.signal),
+        new Promise(resolve => { timer = setTimeout(() => { controller.abort(); resolve(); }, 1800); })]);
+    } catch { /* Last accepted heartbeat remains authoritative when offline. */ }
+    finally { clearTimeout(timer); }
+  }
 }
 module.exports = { RuntimeControl };

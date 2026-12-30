@@ -17,6 +17,7 @@ const REVIEW_ARCHIVE_WAIT_MS = 24 * 60 * 60 * 1000;
 const BALANCE_WAIT_MESSAGE = '平台可用余额不足，原任务已保留；充值到账后自动继续';
 const balanceWaitKey = id => 'delivery-energy-balance-wait:' + id;
 const energyContextKey = id => 'delivery-energy-submit-context:' + id;
+const isSqliteError = error => /^(?:ERR_)?SQLITE_/.test(error?.code || '');
 const sameTxid = (left, right) => typeof left === 'string' && /^[a-f\d]{64}$/i.test(left)
   && typeof right === 'string' && left.toLowerCase() === right.toLowerCase();
 async function hasNoAdTokens(chain, address) {
@@ -106,7 +107,7 @@ class Engine {
     }
     if (token.rawBalance === null || BigInt(token.rawBalance) < BigInt(rawAmount)) throw new Error('广告代币余额不足');
   }
-  async start(mode, preflight, recovery = null, { assertCurrent = () => {}, beforeRun = null } = {}) {
+  async start(mode, preflight, recovery = null, { assertCurrent = () => {}, beforeRun = null, crashResume = false } = {}) {
     assertCurrent();
     if (this.closed) throw new Error('程序已关闭');
     if (!['simulate', 'live'].includes(mode)) throw new Error('运行模式无效');
@@ -114,19 +115,28 @@ class Engine {
     if (!beforeRun) this.manualBatches.cancelPreview();
     this.runId = crypto.randomUUID();
     const config = effectiveConfig(validate(this.getConfig(), mode));
+    // Only an interrupted, unlimited scan can be continued without losing the
+    // per-run counters. The desktop separately verifies the original consent.
+    if (crashResume) {
+      if (recovery || beforeRun || config.maxPerRun) throw new Error('自动恢复不能重置本次上限或自动启动手动批次，请手动确认');
+      if (mode === 'live' && config.assetType === 'TRC10' && !this.pool?.vault?.unlocked) throw new Error('钱包池未解锁，请手动确认启动');
+    }
     if (recovery) this.assertEnergyRecovery(recovery);
     else this.cancelEnergyRecovery();
-    const restartScanMode = recovery ? 'latest' : config.restartScanMode;
-    const unfinishedPolicy = recovery ? 'skip' : config.unfinishedPolicy;
+    const restartScanMode = crashResume ? 'resume' : recovery ? 'latest' : config.restartScanMode;
+    const unfinishedPolicy = crashResume ? 'resend' : recovery ? 'skip' : config.unfinishedPolicy;
     const read = async fn => {
       try { return await fn(); }
       catch (error) { if (recovery) error.recoveryTransient = true; throw error; }
     };
     this.state = 'starting'; this.busy = true; this.lastError = ''; this.failure = null; this.resourceWait = null;
     try {
+      // A read-only failure may have prevented pausing the previous manual
+      // batch. Retry that write before a normal start can select any of it.
+      if (this.batchHoldFailed) { this.manualBatches.holdUnsent(); this.batchHoldFailed = false; }
       const energyMode = mode === 'live' ? await this.energyPolicy?.refreshForSend() : undefined;
       const chain = this.getChain(config);
-      const checked = preflight || await read(() => chain.preflight());
+      const checked = (!crashResume && preflight) || await read(() => chain.preflight());
       if (recovery) {
         this.assertEnergyRecovery(recovery);
         this.wallet = checked.resources;
@@ -151,14 +161,23 @@ class Engine {
       this.mode = mode; this.config = structuredClone(config); this.chain = chain;
       if (!recovery) { this.metrics = { scanned: 0, matched: 0, skipped: 0, sent: 0, simulated: 0 }; this.outcomes.clear(); }
       this.cursorKey = 'cursor:' + fingerprint(config, mode);
-      this.height = restartScanMode === 'resume' ? this.store.getMeta(this.cursorKey) ?? latest : latest;
+      const cursor = restartScanMode === 'resume' ? this.store.getMeta(this.cursorKey) : null;
+      if (crashResume) {
+        if (!Number.isSafeInteger(cursor) || cursor < 0) throw new Error('未找到有效扫描断点，请手动确认启动');
+        if (this.store.pending().length || this.store.unresolvedEnergyOrders().length)
+          throw new Error('存在待确认交易，请先完成核查');
+      }
+      this.height = cursor ?? latest;
       this.headHeight = latest;
       if (latest < this.height) throw new Error('节点高度低于上次扫描进度，请核对节点');
-      if (latest - this.height > config.maxCatchUpBlocks && !this.dispatchBacklogApplies()) throw new Error(`积压 ${latest - this.height} 个区块，超过补扫上限。请调整补扫上限，或把重新启动扫描起点设为“最新区块”`);
+      if (latest - this.height > config.maxCatchUpBlocks && (crashResume || !this.dispatchBacklogApplies())) throw new Error(`积压 ${latest - this.height} 个区块，超过补扫上限。请调整补扫上限，或把重新启动扫描起点设为“最新区块”`);
       // A saved queue contains exact amounts/contracts. Do not send it under new settings.
       if (unfinishedPolicy === 'resend' && this.store.queued(mode, config).some(row => row.token !== config.tokenContract || row.amount !== config.sendAmount || row.rpc !== config.rpcUrl)) throw new Error('等待队列使用旧节点、合约或金额，请先选择“不补发”或在记录页取消等待投放');
       let skipped = 0;
       this.store.transaction(() => {
+        // Order reconciliation can put a previously submitted manual row
+        // back in the waiting queue after this process has opened its store.
+        if (crashResume) this.manualBatches.holdUnsent();
         if (unfinishedPolicy === 'skip') skipped = this.store.skipUnsent(mode);
         if (recovery) {
           // Old signed transactions remain available for receipt checks only.
@@ -179,12 +198,24 @@ class Engine {
       }
       this.energyRecoveryAllowed = mode === 'live' && config.assetType === 'TRC20' && config.autoResumeEnergy;
       this.balanceQueueBacklog = 0;
-      this.running = true; this.state = 'running'; this.lastResourceAt = Date.now();
+      this.lastResourceAt = Date.now();
       this.log('info', `启动策略：${config.maxPerRun ? '本次上限 ' + config.maxPerRun + ' 个地址' : '本次无地址数上限'}；${restartScanMode === 'latest' ? '从最新已确认区块开始' : '接着上次区块扫描'}（${this.height}）；${unfinishedPolicy === 'skip' ? '不补发旧等待队列，已略过 ' + skipped + ' 条' : '补发旧等待队列'}`);
       this.log('info', mode === 'live' ? '正式投放已启动；仅处理已确认区块' : '模拟监听已启动；仅记录命中，不签名、不广播');
       this.startBackgroundConfirmation();
-      this.loopPromise = this.loop().finally(() => { this.busy = false; this.armEnergyRecovery(); });
-    } catch (error) { this.state = 'stopped'; this.busy = false; throw error; }
+      this.running = true; this.state = 'running';
+      this.reportedStreak = this.failureStreak();
+      this.onRunState?.(true, { manualBatch: Boolean(beforeRun) });
+      this.loopPromise = this.loop().catch(error => this.fail(error, 'cleanup')).finally(() => {
+        this.busy = false;
+        if (this.failure) this.state = 'fault';
+        try { this.armEnergyRecovery(); }
+        catch (error) { this.fail(error, 'energy-recovery'); }
+      });
+    } catch (error) {
+      this.state = 'stopped'; this.busy = false;
+      if (this.running || isSqliteError(error)) this.fail(error, 'start');
+      throw error;
+    }
   }
   runLimitReached() { return this.config?.maxPerRun > 0 && this.metrics.sent + this.metrics.simulated >= this.config.maxPerRun; }
   cancelEnergyRecovery(reason = '') {
@@ -220,7 +251,10 @@ class Engine {
     const intervalMs = recovery.status.intervalSeconds * 1000;
     recovery.status.nextCheckAt = Date.now() + intervalMs;
     clearTimeout(this.energyRecoveryTimer);
-    this.energyRecoveryTimer = setTimeout(() => { this.checkEnergyRecovery().catch(error => this.fail(error)); }, intervalMs);
+    this.energyRecoveryTimer = setTimeout(async () => {
+      try { await this.checkEnergyRecovery(); }
+      catch (error) { this.fail(error, 'energy-recovery'); }
+    }, intervalMs);
     this.energyRecoveryTimer.unref();
   }
   checkEnergyRecovery() {
@@ -253,7 +287,7 @@ class Engine {
           recovery.status.message = redact(error.message, this.getConfig());
           this.log('warn', `自动恢复检查暂未通过：${error.message}；${recovery.status.intervalSeconds} 秒后再次检查`);
         } else {
-          this.cancelEnergyRecovery(); this.fail(new Error('自动恢复已停止：' + error.message));
+          this.cancelEnergyRecovery(); this.fail(isSqliteError(error) ? error : new Error('自动恢复已停止：' + error.message), 'energy-recovery');
         }
       }
     })().finally(() => {
@@ -276,17 +310,33 @@ class Engine {
     });
   }
   wakeAll() { for (const finish of [...this.waiters]) finish(); }
+  reportFault(error, phase) {
+    // The independent diagnostics sink may itself be unavailable, e.g. a full
+    // disk. Never recurse into SQLite or strand the current worker on failure.
+    try { this.onFault?.(error, phase)?.catch?.(() => {}); } catch {}
+  }
+  haltWorkers() {
+    const active = this.running;
+    this.running = false; this.wakeAll();
+    if (active) {
+      try { this.onRunState?.(false); }
+      catch (error) { this.reportFault(error, 'cleanup'); }
+    }
+  }
   stop() {
     this.onManualStop?.();
     this.manualBatches.cancelPreview();
     this.manualRetry.cancel();
-    this.cancelEnergyRecovery('已取消自动恢复；后续需手动启动');
-    if (this.state === 'starting') throw new Error('预检正在完成，请稍后暂停');
-    this.manualBatches.holdUnsent();
-    if (!this.running) return;
-    this.running = false; this.state = 'stopping'; this.wakeAll();
-    this.dispatch.withdrawPresence();
-    this.log('info', '正在暂停：不再开始新投放；已广播交易继续核查');
+    if (this.state === 'starting' && !this.energyRecovery) throw new Error('预检正在完成，请稍后暂停');
+    const active = this.running;
+    this.haltWorkers();
+    if (active) this.state = 'stopping';
+    try {
+      this.cancelEnergyRecovery('已取消自动恢复；后续需手动启动');
+      if (active) this.dispatch.withdrawPresence();
+      this.manualBatches.holdUnsent();
+      if (active) this.log('info', '正在暂停：不再开始新投放；已广播交易继续核查');
+    } catch (error) { this.fail(error, 'cleanup'); }
   }
   async stopAndWait() { this.stop(); await this.loopPromise; await this.energyRecoveryPass; }
   async close() {
@@ -294,25 +344,42 @@ class Engine {
     clearInterval(this.statisticsTimer); this.statisticsTimer = null;
     await this.stopAndWait(); await this.confirmationPass; await this.statisticsPass; await this.watchPreview;
   }
-  fail(error) {
-    this.manualBatches.cancelPreview();
-    this.manualBatches.holdUnsent();
+  fail(error, phase = 'engine') {
+    // Stop new work before any fallible cleanup. Hold the busy lock until all
+    // workers have drained; an already broadcast transaction still needs its
+    // original receipt. A second error must not replace the primary fault.
+    this.haltWorkers();
+    error ||= new Error('后台任务异常');
     if (error.code !== 'INSUFFICIENT_ENERGY') {
       this.cancelEnergyRecovery();
       if (this.failure?.code === 'INSUFFICIENT_ENERGY') this.failure = error;
     }
-    this.failure ||= error; this.running = false; this.wakeAll();
+    this.failure ||= error;
     this.state = this.busy ? 'stopping' : 'fault';
-    this.lastError = redact(error.message || String(error), this.getConfig());
-    this.log('error', error.message || String(error));
+    this.reportFault(error, phase);
+    try { this.lastError = redact(this.failure.message || String(this.failure), this.getConfig()); }
+    catch { this.lastError = '后台任务异常，已停止投放'; }
+    this.manualBatches.cancelPreview();
+    try { this.dispatch.withdrawPresence(); }
+    catch (cleanupError) { this.energyRecoveryAllowed = false; this.reportFault(cleanupError, 'cleanup'); }
+    try { this.manualBatches.holdUnsent(); }
+    catch (cleanupError) {
+      this.batchHoldFailed = true; this.energyRecoveryAllowed = false; this.reportFault(cleanupError, 'cleanup');
+    }
+    try { this.log('error', this.lastError); }
+    catch (logError) { this.energyRecoveryAllowed = false; this.reportFault(logError, 'log'); }
   }
   startBackgroundConfirmation() {
     if (this.confirmationTimer || this.closed) return;
-    this.confirmationTimer = setInterval(() => {
-      this.confirmExecuted().catch(error => { if (!this.closed && !isRateLimitError(error)) this.fail(error); });
+    this.confirmationTimer = setInterval(async () => {
+      try { await this.confirmExecuted(); }
+      catch (error) { if (!this.closed && !isRateLimitError(error)) this.fail(error, 'confirm'); }
     }, 5000);
     this.confirmationTimer.unref();
-    this.statisticsTimer = setInterval(() => { this.backfillStatistics().catch(() => {}); }, 5000);
+    this.statisticsTimer = setInterval(async () => {
+      try { await this.backfillStatistics(); }
+      catch (error) { if (isSqliteError(error)) this.reportFault(error, 'confirm'); }
+    }, 5000);
     this.statisticsTimer.unref();
   }
   captureReceipt(row, info) {
@@ -376,7 +443,7 @@ class Engine {
           this.confirmationErrors = 0;
         }
         catch (error) {
-          if (error.halt) { this.fail(error); break; }
+          if (error.halt || isSqliteError(error)) { this.fail(error, 'confirm'); break; }
           if (isRateLimitError(error)) break;
           if (error.deliveryFailure) {
             if (this.outcomes.get(row.id) === true) { this.outcomes.set(row.id, null); this.refreshSent(); }
@@ -471,7 +538,10 @@ class Engine {
       }
       if (current()) this.log(failed ? 'warn' : 'info', `监听入库：已有广告代币跳过 ${funded} 个，零余额 ${empty} 个。启动后复核零余额和未查完的地址`);
     }).catch(error => {
-      if (current()) this.log('warn', `监听入库检查未完成，启动后重试：${error.message}`);
+      if (!current()) return;
+      if (isSqliteError(error)) return this.fail(error, 'watch');
+      try { this.log('warn', `监听入库检查未完成，启动后重试：${error.message}`); }
+      catch (logError) { this.reportFault(error, 'watch'); this.fail(logError, 'log'); }
     });
   }
   async watchIntakeLoop(keepAlive = false) {
@@ -654,15 +724,22 @@ class Engine {
   noteOutcome(row, success) {
     const previous = this.outcomes.get(row.id);
     this.outcomes.set(row.id, success);
-    this.refreshSent();
+    const streak = this.refreshSent();
     if (previous === success) return;
-    const streak = this.failureStreak();
     if (!success) {
       this.log('warn', `本笔重试已结束；连续未成功 ${streak}/${FAILURE_LIMIT}：${row.address}；交易 ${row.txid || '未广播'}${streak < FAILURE_LIMIT ? '；继续后续地址' : ''}`);
       if (this.running && streak >= FAILURE_LIMIT) this.fail(new Error(`连续 ${FAILURE_LIMIT} 笔投放在重试后仍未成功，已暂停；记录和交易哈希保留`));
     }
   }
-  refreshSent() { this.metrics.sent = [...this.outcomes.values()].filter(value => value === true).length; }
+  refreshSent() {
+    this.metrics.sent = [...this.outcomes.values()].filter(value => value === true).length;
+    const streak = this.failureStreak();
+    if (this.running && streak !== this.reportedStreak) {
+      this.reportedStreak = streak;
+      this.onStreak?.(streak);
+    }
+    return streak;
+  }
   ordinaryPipelineReady(orders, pending) {
     if (!orders.length) return true;
     const policy = this.energyPolicy.value;
@@ -781,6 +858,7 @@ class Engine {
         const order = await this.submitGateway(client, { admission_id: admitted.admission_id, txid: prepared.txid, signed_transaction: prepared.signed }, admitted.expires_at, policy.revision);
         this.acceptEnergyOrder(row.id, order);
       } catch (error) {
+        if (isSqliteError(error)) throw error;
         this.recordEnergySubmitError(row.id, error);
         if (error.status === 409 && error.broadcastStarted === false
           && this.dispatch.restore(row.id, error.waitProof, error.nextAt)) return false;
@@ -807,6 +885,7 @@ class Engine {
       }
       return true;
     } catch (error) {
+      if (isSqliteError(error)) throw error;
       if (this.dispatch.recordUnsignedWait(original, saved, error)) return false;
       if (error.status === 409 && error.code === 'energy_balance_wait') this.dispatch.admitted(original);
       this.resourceWait = error.status === 409 && error.code === 'energy_balance_wait'
@@ -976,13 +1055,14 @@ class Engine {
       if (this.outcomes.has(deliveryId)) this.noteOutcome(row, false);
     }
   }
-  async syncEnergyOrders() {
+  async syncEnergyOrders(assertCurrent = () => {}) {
     if (!this.energyPolicy?.linked()) return;
     const config = this.getConfig();
     await this.dispatch.syncCancelled(config);
     const orders = this.store.unresolvedEnergyOrders().filter(saved => saved.delivery_id !== this.activeDeliveryId
       && saved.platform_origin === config.platformUrl && saved.device_id === config.platformDeviceId);
     for (const saved of orders.slice(0, 5)) {
+      assertCurrent();
       if (this.closed || this.installPending) break;
       if (saved.delivery_id === this.activeDeliveryId) continue;
       try {
@@ -1004,6 +1084,7 @@ class Engine {
         }
         this.acceptEnergyOrder(saved.delivery_id, result);
       } catch (error) {
+        if (isSqliteError(error)) throw error;
         const key = energyContextKey(saved.delivery_id), context = this.store.getMeta(key);
         if (context?.ordinaryAcceptance?.eligible) this.store.setMeta(key, { ...context, ordinaryAcceptance: { ...context.ordinaryAcceptance, eligible: false } });
         this.store.updateEnergyOrder(saved.delivery_id, { detail: redact(error.message, config) + '；继续查询原订单' });
@@ -1023,7 +1104,7 @@ class Engine {
           if (await this.settle(row, false, true)) { this.noteOutcome(row, true); return true; }
           if (await this.settle(row, false, false)) { this.noteOutcome(row, true); return true; }
         } catch (error) {
-          if (error.halt) throw error;
+          if (error.halt || isSqliteError(error)) throw error;
           if (isRateLimitError(error)) return this.waitForCapacity(error, row);
           lastReason = redact(nodeReason(error), this.getConfig());
         }
@@ -1106,6 +1187,7 @@ class Engine {
         if (!accepted) this.log('warn', `${detail}；地址 ${row.address}；交易 ${row.txid}`);
         if (await this.settle(row, true, false)) { this.noteOutcome(row, true); return true; }
       } catch (error) {
+        if (isSqliteError(error)) throw error;
         if (error.cancelled) return false;
         if (error.policyWait) { this.resourceWait = error.message; return false; }
         if (error.resourceWait) {
@@ -1158,7 +1240,7 @@ class Engine {
             if (this.store.getMeta(this.cursorKey + ':dispatch-backlog')) this.store.setMeta(this.cursorKey + ':dispatch-backlog', null);
           }
         } catch (error) {
-          if (error.halt) throw error;
+          if (error.halt || isSqliteError(error)) throw error;
           if (isRateLimitError(error)) { capacityDelayed = true; await this.waitForCapacity(error); continue; }
           consecutiveErrors++;
           if (consecutiveErrors <= 3 || consecutiveErrors % 5 === 0) this.log('warn', `扫描暂不可用（第 ${consecutiveErrors} 次）：${error.message}。保留原进度后重试`);
@@ -1178,7 +1260,8 @@ class Engine {
         const processed = await this.sendNext();
         if (processed) this.store.setMeta('last-send-finished-at', Date.now());
         if (this.config.maxPerRun > 0 && this.metrics.sent + this.metrics.simulated >= this.config.maxPerRun) {
-          this.log('info', `已达到本次 ${this.config.maxPerRun} 个地址上限，自动暂停`); this.running = false; this.wakeAll(); break;
+          this.haltWorkers();
+          this.log('info', `已达到本次 ${this.config.maxPerRun} 个地址上限，自动暂停`); break;
         }
         if (Date.now() - this.lastResourceAt > 15000 && this.chain.wallet) {
           try { this.wallet = await this.chain.resources(); this.lastResourceAt = Date.now(); }
@@ -1188,14 +1271,19 @@ class Engine {
     }
   }
   async loop() {
-    const guard = promise => promise.catch(error => this.fail(error));
+    const guard = async (phase, task) => {
+      try { await task(); }
+      catch (error) { this.fail(error, phase); }
+    };
     // Await all workers even after an error: an already-broadcast send must finish
     // reconciliation before the app can unlock settings or close its database.
-    await Promise.all([guard(this.scanLoop()), guard(this.sendLoop()), guard(this.watchIntakeLoop(true))]);
-    this.manualBatches.holdUnsent();
-    if (!this.closed) await this.confirmExecuted();
-    if (this.failure) { this.state = 'fault'; this.lastError = redact(this.failure.message || String(this.failure), this.config); }
-    else { this.state = 'stopped'; this.log('info', '任务已暂停；进度已保存，已发送交易继续在后台核查最终确认'); }
+    await Promise.all([guard('scan', () => this.scanLoop()), guard('send', () => this.sendLoop()),
+      guard('watch', () => this.watchIntakeLoop(true))]);
+    this.haltWorkers();
+    if (!this.failure) await guard('cleanup', () => this.manualBatches.holdUnsent());
+    if (!this.closed) await guard('confirm', () => this.confirmExecuted());
+    if (!this.failure) await guard('log', () => this.log('info', '任务已暂停；进度已保存，已发送交易继续在后台核查最终确认'));
+    this.state = this.failure ? 'fault' : 'stopped';
   }
   async inspectReviewAttempt(row, attempt, chain) {
     const evidence = { txid: attempt.txid, kind: 'unknown', reason: '', expiration: null, source: null };
@@ -1374,20 +1462,28 @@ class Engine {
       return this.store.record(id);
     } finally { this.busy = false; this.reconciling = false; }
   }
-  async reconcile() {
+  async reconcile({ assertCurrent = () => {} } = {}) {
     if (this.busy) throw new Error('请先暂停任务');
+    assertCurrent();
     this.busy = true; this.reconciling = true;
     try {
       await this.confirmationPass;
-      await this.syncEnergyOrders();
+      assertCurrent();
+      await this.syncEnergyOrders(assertCurrent);
+      assertCurrent();
       const results = [];
       for (const row of this.store.pending()) {
+        assertCurrent();
         if (this.store.requiresAllAttemptReview(row)) { results.push({ id: row.id, confirmed: false, error: '这条记录已进入逐笔人工核查，请打开记录详情重新核查全部历史尝试' }); continue; }
         const config = this.getConfig();
         const chain = this.getChain({ ...config, assetType: row.asset_type || 'TRC20', tokenId: row.token, tokenContract: row.token, rpcUrl: row.rpc || config.rpcUrl });
         try { results.push({ id: row.id, confirmed: await this.settle(row, false, true, chain) }); }
-        catch (error) { results.push({ id: row.id, error: redact(error.message, this.getConfig()) }); }
+        catch (error) {
+          if (isSqliteError(error)) throw error;
+          results.push({ id: row.id, error: redact(error.message, this.getConfig()) });
+        }
       }
+      assertCurrent();
       if (results.length && results.every(row => row.confirmed)) { this.lastError = ''; this.state = 'stopped'; }
       return results;
     } finally { this.busy = false; this.reconciling = false; }

@@ -12,6 +12,7 @@ function attachDesktopControl(application, channel = process) {
     if (!message || typeof message !== 'object') return;
     try {
       if (message.type === 'shutdown') await stop();
+      else if (message.type === 'restore-interrupted' && !shutdown) await application.resumeInterrupted?.(message.key);
       else if (message.type === 'pause') {
         await application.pause('桌面界面暂不可用，已暂停后续投放');
         send({ type: 'paused', id: message.id });
